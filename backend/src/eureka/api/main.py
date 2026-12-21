@@ -89,3 +89,8 @@ app.include_router(foundation_router)
 app.include_router(webauthn_router)
 app.include_router(transcription_router)
 
+if settings.NEWSPAPER_PIPELINE_ENABLED:
+    from eureka.newspaper.api_router import router as newspaper_router
+
+    app.include_router(newspaper_router)
+

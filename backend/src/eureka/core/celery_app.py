@@ -31,6 +31,7 @@ celery_app = Celery(
         "eureka.tasks.scoring_tasks",
         "eureka.tasks.outbox_tasks",
         "eureka.workers.extraction_tasks",
+        "eureka.newspaper.tasks",
     ],
 )
 
@@ -40,6 +41,7 @@ quad_exchange = Exchange("quad_ingestion", type="direct")
 irf_exchange = Exchange("irf_binding", type="direct")
 processor_exchange = Exchange("processor", type="direct")
 outbox_exchange = Exchange("outbox", type="direct")
+newspaper_exchange = Exchange("newspaper_ocr", type="direct")
 
 celery_app.conf.task_queues = (
     Queue("default", default_exchange, routing_key="default"),
@@ -47,6 +49,7 @@ celery_app.conf.task_queues = (
     Queue("irf_binding", irf_exchange, routing_key="irf_binding"),
     Queue("processor", processor_exchange, routing_key="processor"),
     Queue("outbox", outbox_exchange, routing_key="outbox"),
+    Queue("newspaper_ocr", newspaper_exchange, routing_key="newspaper_ocr"),
 )
 
 celery_app.conf.task_default_queue = "default"
@@ -67,6 +70,7 @@ celery_app.conf.task_routes = {
     "eureka.conclusion.outbox_worker.*": {"queue": "outbox", "routing_key": "outbox"},
     "eureka.tasks.outbox_tasks.*": {"queue": "outbox", "routing_key": "outbox"},
     "eureka.workers.extraction_tasks.*": {"queue": "processor", "routing_key": "processor"},
+    "eureka.newspaper.tasks.*": {"queue": "newspaper_ocr", "routing_key": "newspaper_ocr"},
 }
 
 # General worker settings
@@ -96,5 +100,15 @@ celery_app.conf.beat_schedule = {
         "task": "eureka.scoring.scoring_tasks.calculate_composite_index_task",
         "schedule": 900.0,  # 15 minutes
         "options": {"queue": "processor"},
+    },
+    "dispatch-newspaper-outbox-every-5s": {
+        "task": "eureka.newspaper.tasks.dispatch_newspaper_outbox_task",
+        "schedule": float(settings.NEWSPAPER_OUTBOX_POLL_INTERVAL_SECONDS),
+        "options": {"queue": "newspaper_ocr"},
+    },
+    "recover-newspaper-leases-every-30s": {
+        "task": "eureka.newspaper.tasks.recover_newspaper_leases_task",
+        "schedule": 30.0,
+        "options": {"queue": "newspaper_ocr"},
     },
 }
