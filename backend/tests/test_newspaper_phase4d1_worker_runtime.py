@@ -385,7 +385,7 @@ def test_clean_subprocess_lazy_import_isolation() -> None:
     assert proc.returncode == 0, f"Isolation check failed:\nSTDOUT={proc.stdout}\nSTDERR={proc.stderr}"
 
 
-def test_worker_venv_pypdfium2_render_paramiko_and_docai_when_installed() -> None:
+def test_worker_venv_pypdfium2_render_and_paramiko_when_installed() -> None:
     if importlib.util.find_spec("pypdfium2") is None or importlib.util.find_spec("PIL") is None:
         pytest.skip("pypdfium2/Pillow not installed in core API venv; run inside isolated newspaper worker venv.")
 
@@ -408,8 +408,8 @@ def test_worker_venv_pypdfium2_render_paramiko_and_docai_when_installed() -> Non
     assert hasattr(paramiko, "RejectPolicy")
     assert hasattr(paramiko, "MissingHostKeyPolicy")
 
-    import google.cloud.documentai as docai
-
+def test_worker_venv_document_ai_when_installed() -> None:
+    docai = pytest.importorskip("google.cloud.documentai")
     assert hasattr(docai, "DocumentProcessorServiceClient")
 
 

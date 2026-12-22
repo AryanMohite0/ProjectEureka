@@ -598,7 +598,7 @@ def test_l3_live_redis_celery_non_eager_mock_roundtrip(tmp_path: Path):
             return task_id
 
         with SessionLocal() as s:
-            summary = NewspaperOutboxDispatcher().dispatch_pending_jobs(s, publisher=_redis_publisher, settings=cfg)
+            summary = NewspaperOutboxDispatcher().dispatch_pending_jobs(s, publisher=_redis_publisher, settings=cfg, edition_id=ed_id)
             s.commit()
         assert summary.dispatched_jobs == 1 and len(published_ids) == 1
         assert r.llen("newspaper_ocr") == 1

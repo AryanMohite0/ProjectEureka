@@ -263,12 +263,14 @@ def test_l1_phase4d_engine_resolver_sftp_task_flags_and_isolation() -> None:
             assert route_cfg.get("queue") != "newspaper_ocr"
 
     # Zero heavy ML/PDF/SFTP libraries imported in clean API/task process; zero /newspaper HTTP routes exposed
-    for mod in ("fitz", "pymupdf", "paddle", "paddleocr", "paddlex", "pypdfium2", "paramiko"):
-        assert mod not in sys.modules
-
-    from eureka.api.main import app
-
-    assert not any("newspaper" in getattr(r, "path", "").lower() for r in app.routes)
+    # Other test modules may legitimately import worker dependencies during collection.
+    subprocess.run(
+        [sys.executable, "-c", "import sys; from eureka.newspaper import tasks; "
+         "from eureka.api.main import app; "
+         "assert not any(mod in sys.modules for mod in ('fitz','pymupdf','paddle','paddleocr','paddlex','pypdfium2','paramiko')); "
+         "assert not any('newspaper' in getattr(r,'path','').lower() for r in app.routes)"],
+        env=dict(os.environ, NEWSPAPER_PIPELINE_ENABLED="false"), check=True, timeout=60,
+    )
 
     # Dependency manifest separation preserved
     backend_dir = Path(__file__).resolve().parent.parent
@@ -747,6 +749,7 @@ def test_l3_live_redis_outbox_dispatch_to_isolated_newspaper_ocr_queue(pg16_engi
                         kwargs={"page_id": str(job.page_id), "job_id": str(job.id)},
                         task_id=tid,
                         queue="newspaper_ocr",
+                        ignore_result=True,
                     ).id
                 ),
                 edition_id=edition_id,
