@@ -72,6 +72,13 @@ class NonRetryableOCRError(OCRProcessingError):
         )
 
 
+class RemoteOCRPending(NonRetryableOCRError):
+    """Native processing finished; an external GPU coordinator owns the next step."""
+
+    def __init__(self) -> None:
+        super().__init__("Awaiting remote GPU text extraction.", error_code="OCR_REMOTE_PENDING")
+
+
 @dataclass(frozen=True)
 class PageProcessingRequest:
     """Engine-neutral page input passed to a BaseOCREngine."""

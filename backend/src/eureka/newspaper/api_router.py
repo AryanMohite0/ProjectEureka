@@ -25,6 +25,7 @@ from eureka.api.auth import TokenData, get_current_user
 from eureka.core.config import Settings, get_settings
 from eureka.core.database import sync_db_context
 from eureka.newspaper.api_contracts import (
+    NewspaperOperationsDTO,
     NewspaperAPIErrorDTO,
     NewspaperEditionDetailDTO,
     NewspaperEditionSummaryDTO,
@@ -109,6 +110,18 @@ def _read_bounded_upload(file_obj: UploadFile, *, max_bytes: int = DEFAULT_MAX_U
             http_status=status.HTTP_400_BAD_REQUEST,
         )
     return b"".join(chunks)
+
+
+@router.get("/operations", response_model=NewspaperOperationsDTO, response_model_exclude_none=True)
+def operations_endpoint(
+    current_user: TokenData = Depends(get_current_user),
+    session: Session = Depends(get_newspaper_db),
+    service: NewspaperReadService = Depends(get_newspaper_service),
+):
+    try:
+        return service.operations(session, current_user)
+    except NewspaperServiceError as exc:
+        return _handle_service_error(exc)
 
 
 @router.get(
@@ -271,6 +284,14 @@ def upload_edition_endpoint(
         return _error_response("INTERNAL_ERROR", "Unexpected error accepting edition upload.", 500)
 
 
+def _optional_newspaper_storage(settings: Settings) -> Optional[LocalNewspaperStorage]:
+    """Best-effort storage handle for stat-only preview availability flags on metadata routes."""
+    try:
+        return LocalNewspaperStorage.from_settings(settings, require_feature_enabled=True)
+    except NewspaperStorageError:
+        return None
+
+
 @router.get(
     "/editions/{edition_id}",
     response_model=NewspaperEditionDetailDTO,
@@ -281,10 +302,12 @@ def get_edition_detail_endpoint(
     edition_id: uuid.UUID,
     current_user: TokenData = Depends(get_current_user),
     session: Session = Depends(get_newspaper_db),
+    settings: Settings = Depends(get_newspaper_settings),
     service: NewspaperReadService = Depends(get_newspaper_service),
 ):
     try:
-        return service.get_edition_detail(session, current_user, edition_id)
+        storage = _optional_newspaper_storage(settings)
+        return service.get_edition_detail(session, current_user, edition_id, storage=storage)
     except NewspaperServiceError as exc:
         return _handle_service_error(exc)
     except Exception:
@@ -323,10 +346,14 @@ def list_edition_pages_endpoint(
     offset: int = Query(default=0, ge=0, le=10_000),
     current_user: TokenData = Depends(get_current_user),
     session: Session = Depends(get_newspaper_db),
+    settings: Settings = Depends(get_newspaper_settings),
     service: NewspaperReadService = Depends(get_newspaper_service),
 ):
     try:
-        return service.list_edition_pages(session, current_user, edition_id, limit=limit, offset=offset)
+        storage = _optional_newspaper_storage(settings)
+        return service.list_edition_pages(
+            session, current_user, edition_id, limit=limit, offset=offset, storage=storage
+        )
     except NewspaperServiceError as exc:
         return _handle_service_error(exc)
     except Exception:
@@ -344,10 +371,12 @@ def get_page_metadata_endpoint(
     page_id: uuid.UUID,
     current_user: TokenData = Depends(get_current_user),
     session: Session = Depends(get_newspaper_db),
+    settings: Settings = Depends(get_newspaper_settings),
     service: NewspaperReadService = Depends(get_newspaper_service),
 ):
     try:
-        return service.get_page_metadata(session, current_user, edition_id, page_id)
+        storage = _optional_newspaper_storage(settings)
+        return service.get_page_metadata(session, current_user, edition_id, page_id, storage=storage)
     except NewspaperServiceError as exc:
         return _handle_service_error(exc)
     except Exception:
@@ -357,18 +386,21 @@ def get_page_metadata_endpoint(
 @router.get(
     "/editions/{edition_id}/pages/{page_id}/image",
     operation_id="newspaper_get_page_image",
-    summary="Retrieve authenticated full-resolution rendered newspaper page image",
+    summary="Retrieve authenticated rendered newspaper page image (original or preview variant)",
 )
 def get_page_image_endpoint(
     edition_id: uuid.UUID,
     page_id: uuid.UUID,
+    variant: str = Query(default="original", description="Image variant: 'original' or 'preview'."),
     current_user: TokenData = Depends(get_current_user),
     session: Session = Depends(get_newspaper_db),
     storage: LocalNewspaperStorage = Depends(get_newspaper_storage),
     service: NewspaperReadService = Depends(get_newspaper_service),
 ):
     try:
-        img = service.get_page_image(session, storage, current_user, edition_id, page_id)
+        img = service.get_page_image(
+            session, storage, current_user, edition_id, page_id, variant=variant
+        )
     except NewspaperServiceError as exc:
         return _handle_service_error(exc)
     except NewspaperStorageError:
@@ -382,11 +414,19 @@ def get_page_image_endpoint(
         "ETag": f'"{img.sha256}"',
         "Content-Length": str(img.size_bytes),
         "X-Physical-Page-Number": str(img.physical_page_number),
+        "X-Image-Representation": img.representation,
+        "X-Preview-Available": "true" if img.preview_available else "false",
     }
+    if img.original_sha256:
+        headers["X-Original-Image-Sha256"] = img.original_sha256
     if img.image_width_px is not None:
         headers["X-Image-Width-Px"] = str(img.image_width_px)
     if img.image_height_px is not None:
         headers["X-Image-Height-Px"] = str(img.image_height_px)
+    if img.original_width_px is not None:
+        headers["X-Original-Image-Width-Px"] = str(img.original_width_px)
+    if img.original_height_px is not None:
+        headers["X-Original-Image-Height-Px"] = str(img.original_height_px)
     return Response(content=img.content, media_type=img.content_type, headers=headers)
 
 

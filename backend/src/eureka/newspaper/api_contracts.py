@@ -19,6 +19,13 @@ from typing import List, Optional
 from pydantic import BaseModel, ConfigDict, Field
 
 
+class NewspaperOperationsDTO(BaseModel):
+    can_manage: bool
+    sftp_enabled: Optional[bool] = None
+    last_sftp_receipt: Optional[datetime] = None
+    last_upload: Optional[datetime] = None
+
+
 class NewspaperPublicationDTO(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -61,6 +68,8 @@ class NewspaperPageMetadataDTO(BaseModel):
     status: str
     image_available: bool
     image_sha256: Optional[str] = None
+    preview_available: bool = False
+    preview_content_type: Optional[str] = None
     ocr_text_available: bool
     extraction_method: Optional[str] = None
     ocr_engine: Optional[str] = None
@@ -121,6 +130,11 @@ class NewspaperPageImagePayloadDTO(BaseModel):
     size_bytes: int = Field(ge=1)
     image_width_px: Optional[int] = Field(default=None, ge=1)
     image_height_px: Optional[int] = Field(default=None, ge=1)
+    representation: str = "original"
+    original_sha256: str = ""
+    original_width_px: Optional[int] = Field(default=None, ge=1)
+    original_height_px: Optional[int] = Field(default=None, ge=1)
+    preview_available: bool = False
     content: bytes
 
 

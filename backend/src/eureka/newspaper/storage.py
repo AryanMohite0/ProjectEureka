@@ -25,7 +25,7 @@ from eureka.newspaper.enums import NewspaperAssetKind
 
 ASSET_SEGMENT_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,127}$")
 ALLOWED_ASSET_KINDS = {NewspaperAssetKind.ORIGINAL_PACKAGE.value, NewspaperAssetKind.RENDERED_PAGE.value}
-ALLOWED_EXTENSIONS = {".pdf", ".zip", ".png", ".jpg", ".jpeg", ".tiff"}
+ALLOWED_EXTENSIONS = {".pdf", ".zip", ".png", ".jpg", ".jpeg", ".tiff", ".webp"}
 SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
@@ -227,6 +227,44 @@ def build_page_image_key(
     date_part = publish_date.strftime("%Y/%m/%d")
     uid = uuid.uuid4().hex[:12]
     key = f"pages/{pub_slug}/{date_part}/{ed_slug}/page_{page_number:04d}_{uid}{ext}"
+    return validate_asset_key(key)
+
+
+def build_page_preview_key(
+    *,
+    original_image_key: str,
+    original_sha256: str,
+    max_side_px: int = 3000,
+    extension: str = ".webp",
+) -> str:
+    """Build a deterministic, versioned private storage key for a derived page preview.
+
+    Binding the preview key to `original_sha256[:16]` guarantees automatic invalidation
+    whenever the authoritative original page image is replaced, with zero schema changes.
+    """
+    canonical_orig = validate_asset_key(original_image_key)
+    if not canonical_orig.startswith("pages/"):
+        raise InvalidAssetKeyError(
+            f"Preview key requires a 'pages/' original_image_key, got {original_image_key!r}."
+        )
+    sha_norm = (original_sha256 or "").strip().lower()
+    if not SHA256_HEX_RE.match(sha_norm):
+        raise InvalidAssetKeyError("original_sha256 must be a 64-character lowercase hex digest.")
+    if not isinstance(max_side_px, int) or max_side_px < 100 or max_side_px > 8000:
+        raise InvalidAssetKeyError(f"Invalid preview max_side_px: {max_side_px!r}.")
+    ext = extension.lower() if extension.startswith(".") else f".{extension.lower()}"
+    if ext not in (".webp", ".jpg", ".jpeg"):
+        raise InvalidAssetKeyError(f"Unsupported preview extension: {ext!r}.")
+
+    orig_path = Path(canonical_orig)
+    parent = orig_path.parent.as_posix()
+    stem = orig_path.stem
+    # Keep filename segment strictly within ASSET_SEGMENT_RE (<= 128 chars).
+    max_stem = 128 - len(f"_p_{sha_norm[:16]}_{max_side_px}{ext}")
+    if max_stem < 4:
+        raise InvalidAssetKeyError("Cannot construct safe preview filename segment.")
+    safe_stem = stem[:max_stem].rstrip("._-") or "page"
+    key = f"{parent}/{safe_stem}_p_{sha_norm[:16]}_{max_side_px}{ext}"
     return validate_asset_key(key)
 
 

@@ -20,7 +20,7 @@ from typing import Any, Callable, Dict, Optional, Tuple
 
 from sqlalchemy.orm import Session
 
-from eureka.core.celery_app import celery_app
+from eureka.core.celery_app import celery_app, NEWSPAPER_CONTROL_QUEUE
 from eureka.core.config import Settings, get_settings
 from eureka.core.database import sync_db_context
 from eureka.newspaper.ocr.base import BaseOCREngine, NonRetryableOCRError
@@ -248,7 +248,7 @@ def _celery_page_publisher(job, task_id: str) -> str:
     return str(async_res.id)
 
 
-@celery_app.task(name="eureka.newspaper.tasks.dispatch_newspaper_outbox_task", queue="newspaper_ocr")
+@celery_app.task(name="eureka.newspaper.tasks.dispatch_newspaper_outbox_task", queue=NEWSPAPER_CONTROL_QUEUE)
 def dispatch_newspaper_outbox_task(
     batch_size: Optional[int] = None,
     *,
@@ -402,7 +402,7 @@ def process_newspaper_page_task(
     }
 
 
-@celery_app.task(name="eureka.newspaper.tasks.recover_newspaper_leases_task", queue="newspaper_ocr")
+@celery_app.task(name="eureka.newspaper.tasks.recover_newspaper_leases_task", queue=NEWSPAPER_CONTROL_QUEUE)
 def recover_newspaper_leases_task(
     *,
     session_factory: SessionContextFactory = sync_db_context,
@@ -425,7 +425,7 @@ def recover_newspaper_leases_task(
     }
 
 
-@celery_app.task(name="eureka.newspaper.tasks.poll_newspaper_sftp_task", queue="newspaper_ocr")
+@celery_app.task(name="eureka.newspaper.tasks.poll_newspaper_sftp_task", queue=NEWSPAPER_CONTROL_QUEUE)
 def poll_newspaper_sftp_task(
     *,
     session_factory: SessionContextFactory = sync_db_context,

@@ -25,6 +25,7 @@ from eureka.core.config import Settings, get_settings
 from eureka.newspaper.adapters import DirectUploadAdapter
 from eureka.newspaper.contracts import ContractValidationError, resolve_publication_code
 from eureka.newspaper.api_contracts import (
+    NewspaperOperationsDTO,
     NewspaperEditionDetailDTO,
     NewspaperEditionSummaryDTO,
     NewspaperPageImagePayloadDTO,
@@ -55,7 +56,12 @@ from eureka.newspaper.authorization import (
 from eureka.newspaper.enums import NewspaperPageStatus
 from eureka.newspaper.models import NewspaperEdition, NewspaperPage, NewspaperPublication
 from eureka.newspaper.processing import rerun_failed_page
-from eureka.newspaper.rendering import parse_png_dimensions
+from eureka.newspaper.rendering import (
+    PREVIEW_DEFAULT_CONTENT_TYPE,
+    get_page_preview_key_if_present,
+    is_valid_webp_preview_bytes,
+    parse_image_dimensions,
+)
 from eureka.newspaper.repositories import (
     NewspaperPipelineDisabledError,
     get_edition_with_pages,
@@ -83,6 +89,7 @@ _IMAGE_MIME_BY_EXT = {
     ".jpg": "image/jpeg",
     ".jpeg": "image/jpeg",
     ".tiff": "image/tiff",
+    ".webp": "image/webp",
 }
 
 
@@ -123,10 +130,27 @@ def _extract_optional_pagination_meta(
     return printed_num, supplement_label, is_spread
 
 
-def _build_page_metadata_dto(edition: NewspaperEdition, page: NewspaperPage) -> NewspaperPageMetadataDTO:
+def _read_header_prefix(storage: LocalNewspaperStorage, asset_key: str, max_bytes: int = 65536) -> bytes:
+    """Read only the leading image header bytes (never loads full broadsheet into memory)."""
+    path = storage.resolve_path(asset_key)
+    with open(path, "rb") as handle:
+        return handle.read(max_bytes)
+
+
+def _build_page_metadata_dto(
+    edition: NewspaperEdition,
+    page: NewspaperPage,
+    *,
+    storage: Optional[LocalNewspaperStorage] = None,
+) -> NewspaperPageMetadataDTO:
     printed_num, supplement_label, is_spread = _extract_optional_pagination_meta(edition, page.page_number)
     safe_err = sanitize_error_detail(page.last_error) if page.last_error else None
     is_mock = is_mock_page_extraction(page.extraction_method, page.ocr_engine)
+    preview_key = (
+        get_page_preview_key_if_present(storage, page.rendered_image_key, page.rendered_image_sha256)
+        if storage is not None
+        else None
+    )
     return NewspaperPageMetadataDTO(
         page_id=page.id,
         edition_id=page.edition_id,
@@ -137,6 +161,8 @@ def _build_page_metadata_dto(edition: NewspaperEdition, page: NewspaperPage) -> 
         status=page.status,
         image_available=bool(page.rendered_image_key),
         image_sha256=page.rendered_image_sha256,
+        preview_available=preview_key is not None,
+        preview_content_type=PREVIEW_DEFAULT_CONTENT_TYPE if preview_key is not None else None,
         ocr_text_available=bool(page.ocr_text and page.ocr_text.strip()),
         extraction_method=page.extraction_method,
         ocr_engine=page.ocr_engine,
@@ -230,6 +256,21 @@ class NewspaperReadService:
             raise NewspaperServiceError(str(exc), error_code=exc.error_code, http_status=status_code) from exc
         return edition, page
 
+    def operations(self, session: Session, principal: Any) -> NewspaperOperationsDTO:
+        self._require_enabled()
+        actor = self._auth_op(principal, NewspaperOperation.LIST_PUBLICATIONS)
+        if not actor.is_state_admin:
+            return NewspaperOperationsDTO(can_manage=False)
+        self._auth_op(principal, NewspaperOperation.ADMIN_INGESTION)
+        receipts = dict(session.execute(
+            select(NewspaperEdition.source_type, func.max(NewspaperEdition.created_at))
+            .group_by(NewspaperEdition.source_type)
+        ).all())
+        return NewspaperOperationsDTO(
+            can_manage=True, sftp_enabled=self.settings.NEWSPAPER_SFTP_ENABLED,
+            last_sftp_receipt=receipts.get("sftp_pull"), last_upload=receipts.get("direct_upload"),
+        )
+
     def list_publications(self, session: Session, principal: Any) -> List[NewspaperPublicationDTO]:
         self._require_enabled()
         self._auth_op(principal, NewspaperOperation.LIST_PUBLICATIONS)
@@ -307,13 +348,15 @@ class NewspaperReadService:
         session: Session,
         principal: Any,
         edition_id: uuid.UUID,
+        *,
+        storage: Optional[LocalNewspaperStorage] = None,
     ) -> NewspaperEditionDetailDTO:
         self._require_enabled()
         edition = self._load_authorized_edition(session, principal, edition_id, NewspaperOperation.VIEW_PAGE)
         pages = sorted(edition.pages, key=lambda p: p.page_number)
         return NewspaperEditionDetailDTO(
             edition=_summarize_edition(edition, edition.publication),
-            pages=[_build_page_metadata_dto(edition, p) for p in pages],
+            pages=[_build_page_metadata_dto(edition, p, storage=storage) for p in pages],
         )
 
     def list_edition_pages(
@@ -324,13 +367,17 @@ class NewspaperReadService:
         *,
         limit: int = MAX_LIST_LIMIT,
         offset: int = 0,
+        storage: Optional[LocalNewspaperStorage] = None,
     ) -> List[NewspaperPageMetadataDTO]:
         self._require_enabled()
         edition = self._load_authorized_edition(session, principal, edition_id, NewspaperOperation.VIEW_PAGE)
         bounded_limit = max(1, min(int(limit), MAX_LIST_LIMIT))
         bounded_offset = max(0, int(offset))
         ordered = sorted(edition.pages, key=lambda p: p.page_number)
-        return [_build_page_metadata_dto(edition, p) for p in ordered[bounded_offset : bounded_offset + bounded_limit]]
+        return [
+            _build_page_metadata_dto(edition, p, storage=storage)
+            for p in ordered[bounded_offset : bounded_offset + bounded_limit]
+        ]
 
     def get_page_metadata(
         self,
@@ -338,12 +385,14 @@ class NewspaperReadService:
         principal: Any,
         edition_id: uuid.UUID,
         page_id: uuid.UUID,
+        *,
+        storage: Optional[LocalNewspaperStorage] = None,
     ) -> NewspaperPageMetadataDTO:
         self._require_enabled()
         edition, page = self._load_authorized_page(
             session, principal, edition_id, page_id, NewspaperOperation.VIEW_PAGE
         )
-        return _build_page_metadata_dto(edition, page)
+        return _build_page_metadata_dto(edition, page, storage=storage)
 
     def get_page_image(
         self,
@@ -352,8 +401,18 @@ class NewspaperReadService:
         principal: Any,
         edition_id: uuid.UUID,
         page_id: uuid.UUID,
+        *,
+        variant: str = "original",
     ) -> NewspaperPageImagePayloadDTO:
         self._require_enabled()
+        norm_variant = (variant or "original").strip().lower()
+        if norm_variant not in ("original", "preview"):
+            raise NewspaperServiceError(
+                f"Invalid image variant {variant!r}; expected 'original' or 'preview'.",
+                error_code="VALIDATION_ERROR",
+                http_status=400,
+            )
+
         _edition, page = self._load_authorized_page(
             session, principal, edition_id, page_id, NewspaperOperation.ACCESS_PAGE_IMAGE
         )
@@ -363,6 +422,69 @@ class NewspaperReadService:
                 error_code="ASSET_UNAVAILABLE",
                 http_status=404,
             )
+
+        orig_sha = (page.rendered_image_sha256 or "").strip().lower()
+        orig_ext = Path(page.rendered_image_key).suffix.lower()
+        preview_key = get_page_preview_key_if_present(storage, page.rendered_image_key, orig_sha)
+        preview_available = preview_key is not None
+
+        if norm_variant == "preview":
+            if preview_key is None:
+                raise NewspaperServiceError(
+                    "Preview image is not available for this page.",
+                    error_code="PREVIEW_UNAVAILABLE",
+                    http_status=404,
+                )
+            try:
+                raw = storage.read_bytes(preview_key)
+                if not is_valid_webp_preview_bytes(raw, verify_decode=False):
+                    raise NewspaperServiceError(
+                        "Preview image failed integrity verification.",
+                        error_code="PREVIEW_CORRUPT",
+                        http_status=422,
+                    )
+            except AssetNotFoundError as exc:
+                raise NewspaperServiceError(
+                    "Preview image asset is missing.",
+                    error_code="PREVIEW_UNAVAILABLE",
+                    http_status=404,
+                ) from exc
+            except (InvalidAssetKeyError, NewspaperStorageError) as exc:
+                raise NewspaperServiceError(
+                    "Preview image could not be retrieved safely.",
+                    error_code="STORAGE_ERROR",
+                    http_status=500,
+                ) from exc
+
+            from eureka.newspaper.storage import compute_sha256_bytes
+
+            preview_sha = compute_sha256_bytes(raw)
+            img_w, img_h = parse_image_dimensions(raw, ".webp")
+            orig_w: Optional[int] = None
+            orig_h: Optional[int] = None
+            if orig_ext in (".png", ".jpg", ".jpeg", ".webp"):
+                try:
+                    header_bytes = _read_header_prefix(storage, page.rendered_image_key)
+                    orig_w, orig_h = parse_image_dimensions(header_bytes, orig_ext)
+                except Exception:
+                    orig_w, orig_h = None, None
+            return NewspaperPageImagePayloadDTO(
+                page_id=page.id,
+                edition_id=page.edition_id,
+                physical_page_number=page.page_number,
+                content_type=PREVIEW_DEFAULT_CONTENT_TYPE,
+                sha256=preview_sha,
+                size_bytes=len(raw),
+                image_width_px=img_w,
+                image_height_px=img_h,
+                representation="preview",
+                original_sha256=orig_sha,
+                original_width_px=orig_w,
+                original_height_px=orig_h,
+                preview_available=True,
+                content=raw,
+            )
+
         try:
             raw = storage.read_bytes(
                 page.rendered_image_key,
@@ -387,22 +509,21 @@ class NewspaperReadService:
                 http_status=500,
             ) from exc
 
-        ext = Path(page.rendered_image_key).suffix.lower()
-        img_w: Optional[int] = None
-        img_h: Optional[int] = None
-        if ext == ".png":
-            dims = parse_png_dimensions(raw)
-            if dims is not None:
-                img_w, img_h = dims
+        img_w, img_h = parse_image_dimensions(raw, orig_ext)
         return NewspaperPageImagePayloadDTO(
             page_id=page.id,
             edition_id=page.edition_id,
             physical_page_number=page.page_number,
-            content_type=_IMAGE_MIME_BY_EXT.get(ext, "application/octet-stream"),
-            sha256=page.rendered_image_sha256 or "",
+            content_type=_IMAGE_MIME_BY_EXT.get(orig_ext, "application/octet-stream"),
+            sha256=orig_sha,
             size_bytes=len(raw),
             image_width_px=img_w,
             image_height_px=img_h,
+            representation="original",
+            original_sha256=orig_sha,
+            original_width_px=img_w,
+            original_height_px=img_h,
+            preview_available=preview_available,
             content=raw,
         )
 
@@ -617,7 +738,8 @@ class NewspaperReadService:
         retry_elig = sum(1 for p in pages if p.status == NewspaperPageStatus.RETRY_ELIGIBLE.value)
         processing = sum(1 for p in pages if p.status == NewspaperPageStatus.PROCESSING.value)
         pending_q = sum(
-            1 for p in pages if p.status in (NewspaperPageStatus.PENDING.value, NewspaperPageStatus.QUEUED.value)
+            1 for p in pages if p.status in (NewspaperPageStatus.PENDING.value, NewspaperPageStatus.QUEUED.value,
+                                             NewspaperPageStatus.REMOTE_PENDING.value)
         )
         images_ready = sum(1 for p in pages if p.rendered_image_key)
         mock_pages = sum(1 for p in pages if is_mock_page_extraction(p.extraction_method, p.ocr_engine))

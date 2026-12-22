@@ -41,9 +41,10 @@ from eureka.newspaper.ocr.base import (
     OCRProcessingError,
     PageProcessingRequest,
     RetryableOCRError,
+    RemoteOCRPending,
     normalize_ocr_result,
 )
-from eureka.newspaper.rendering import StaleRenderClaimError
+from eureka.newspaper.rendering import StaleRenderClaimError, generate_and_store_page_preview
 from eureka.newspaper.repositories import enqueue_outbox_job, require_newspaper_pipeline_enabled
 from eureka.newspaper.storage import (
     AssetNotFoundError,
@@ -143,6 +144,7 @@ def _compute_edition_status_from_pages(statuses: Sequence[str]) -> str:
         if s in (
             NewspaperPageStatus.PROCESSING.value,
             NewspaperPageStatus.RETRY_ELIGIBLE.value,
+            NewspaperPageStatus.REMOTE_PENDING.value,
         )
     )
 
@@ -854,8 +856,12 @@ class NewspaperPageProcessor:
             error_text = f"[{type(error).__name__}] {error}"
             retry_override = None
 
+        remote_pending = isinstance(error, RemoteOCRPending)
         can_retry = retryable and (attempt_number < cfg.NEWSPAPER_OCR_MAX_ATTEMPTS)
-        target_status = NewspaperPageStatus.RETRY_ELIGIBLE.value if can_retry else NewspaperPageStatus.FAILED.value
+        if remote_pending:
+            target_status = NewspaperPageStatus.REMOTE_PENDING.value
+        else:
+            target_status = NewspaperPageStatus.RETRY_ELIGIBLE.value if can_retry else NewspaperPageStatus.FAILED.value
 
         stmt = (
             update(NewspaperPage)
@@ -885,7 +891,13 @@ class NewspaperPageProcessor:
         _expire_identity(session, NewspaperPage, page_id)
 
         next_job_id: Optional[uuid.UUID] = None
-        if can_retry:
+        if remote_pending:
+            _mark_job_status(
+                session, page_id=page_id, job_id=job_id,
+                status=NewspaperOutboxStatus.PROCESSED, when=curr_now, last_error=None,
+            )
+            outcome_label = "remote_pending"
+        elif can_retry:
             _mark_job_status(
                 session,
                 page_id=page_id,
@@ -962,7 +974,24 @@ class NewspaperPageProcessor:
                 _renew_lease_or_abort(lease_renewer, stage="post_render", page_id=active_request.page_id)
                 renewed_post_render = True
 
+        if settings is not None and settings.NEWSPAPER_REQUIRE_RENDERED_IMAGE:
+            if not active_request.rendered_image_key or not active_request.rendered_image_sha256:
+                raise NonRetryableOCRError(
+                    "A verified rendered page image is required before text extraction.",
+                    error_code="RENDER_REQUIRED",
+                )
         self.verify_available_assets(storage, active_request)
+
+        # Derive or reuse the lightweight display preview for every processed page
+        # (independent of native PDF extraction or OCR outcome; failure is strictly isolated).
+        if active_request.rendered_image_key and active_request.rendered_image_sha256:
+            generate_and_store_page_preview(
+                storage,
+                original_image_key=active_request.rendered_image_key,
+                original_sha256=active_request.rendered_image_sha256,
+                overwrite=False,
+                best_effort=True,
+            )
 
         pdf_enabled = True if settings is None else bool(settings.NEWSPAPER_PDF_TEXT_EXTRACTION_ENABLED)
         is_pdf_candidate = (
@@ -1004,7 +1033,13 @@ class NewspaperPageProcessor:
 
             progress_hook = _progress_hook
 
-        return _invoke_engine_with_progress(engine, active_request, progress_callback=progress_hook)
+        result = _invoke_engine_with_progress(engine, active_request, progress_callback=progress_hook)
+        if settings is not None and settings.NEWSPAPER_REQUIRE_RENDERED_IMAGE and not result.extracted_text.strip():
+            raise NonRetryableOCRError(
+                "No usable text was extracted. The verified page image remains available.",
+                error_code="EMPTY_OCR_TEXT",
+            )
+        return result
 
     def process_page(
         self,

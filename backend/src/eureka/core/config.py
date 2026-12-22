@@ -132,6 +132,10 @@ class Settings(BaseSettings):
         default=5,
         description="Celery Beat poll interval in seconds for newspaper_job_outbox and lease recovery.",
     )
+    NEWSPAPER_CONTROL_QUEUE_ENABLED: bool = Field(
+        default=False,
+        description="Route newspaper dispatch, recovery and SFTP to a dedicated CPU control queue.",
+    )
     NEWSPAPER_OUTBOX_BATCH_SIZE: int = Field(
         default=20,
         description="Maximum pending newspaper_job_outbox rows claimed per dispatcher tick.",
@@ -150,7 +154,7 @@ class Settings(BaseSettings):
     )
     NEWSPAPER_WORKER_ROLE: Optional[str] = Field(
         default=None,
-        description="Optional explicit worker runtime role ('non_gpu' or 'gpu') preventing accidental mock/GPU mixing on newspaper_ocr.",
+        description="Optional explicit worker role ('non_gpu', 'gpu', or 'control'); control workers handle acquisition and dispatch only.",
     )
     NEWSPAPER_PDF_TEXT_EXTRACTION_ENABLED: bool = Field(
         default=True,
@@ -159,6 +163,10 @@ class Settings(BaseSettings):
     NEWSPAPER_PDF_RENDER_ENABLED: bool = Field(
         default=True,
         description="Render PDF-origin newspaper pages to private PNG assets independently of OCR.",
+    )
+    NEWSPAPER_REQUIRE_RENDERED_IMAGE: bool = Field(
+        default=False,
+        description="Require a hash-verified page image before any text extraction can complete.",
     )
     NEWSPAPER_RENDER_DPI: int = Field(
         default=300,
@@ -239,6 +247,11 @@ class Settings(BaseSettings):
     NEWSPAPER_SFTP_ENABLED: bool = Field(
         default=False,
         description="Explicit opt-in gate for outbound pull-only SFTP newspaper acquisition (automatic polling disabled by default).",
+    )
+    NEWSPAPER_SFTP_POLL_INTERVAL_SECONDS: int = Field(
+        default=60,
+        ge=15,
+        description="Seconds between scheduled pull-only SFTP acquisition checks.",
     )
     NEWSPAPER_SFTP_HOST: Optional[str] = Field(
         default=None,
