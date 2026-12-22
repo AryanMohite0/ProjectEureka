@@ -322,6 +322,12 @@ def process_newspaper_page_task(
             settings=cfg,
         )
     if early_outcome is not None or request is None or claim_token is None:
+        # A dispatcher can publish while its short transaction still holds the page
+        # lock. A broker delivery must retry that transient collision instead of
+        # acknowledging the message and waiting for stale-dispatch recovery.
+        if (early_outcome is not None and early_outcome.reason == "concurrent_claim_in_progress"
+                and not self.request.called_directly):
+            raise self.retry(countdown=min(2 ** self.request.retries, 15), max_retries=5)
         return {
             "status": early_outcome.outcome if early_outcome else "skipped",
             "reason": early_outcome.reason if early_outcome else None,

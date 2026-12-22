@@ -29,6 +29,7 @@ from typing import Dict, List, Optional, Tuple
 import pytest
 from alembic import command
 from alembic.config import Config
+from celery.exceptions import Retry
 from sqlalchemy import create_engine, func, select, text
 from sqlalchemy.orm import Session
 
@@ -62,7 +63,7 @@ from eureka.newspaper import (
     recover_expired_leases_and_dispatches,
     rerun_failed_page,
 )
-from eureka.newspaper.processing import compute_retry_delay_seconds
+from eureka.newspaper.processing import PageProcessOutcome, compute_retry_delay_seconds
 from eureka.newspaper.tasks import (
     dispatch_newspaper_outbox_task,
     process_newspaper_page_task,
@@ -70,6 +71,38 @@ from eureka.newspaper.tasks import (
 )
 
 RAW_TEST_URL = os.getenv("EUREKA_TEST_DB_URL")
+
+
+def test_broker_delivery_retries_when_dispatch_transaction_holds_page_lock(tmp_path, monkeypatch):
+    page_id = uuid.uuid4()
+    cfg = Settings(NEWSPAPER_PIPELINE_ENABLED=True, NEWSPAPER_PDF_RENDER_ENABLED=False,
+                   NEWSPAPER_PDF_TEXT_EXTRACTION_ENABLED=False)
+    storage = LocalNewspaperStorage(tmp_path)
+
+    @contextmanager
+    def session_context():
+        yield None
+
+    monkeypatch.setattr(NewspaperPageProcessor, "claim_page", lambda *args, **kwargs: (
+        None, None, PageProcessOutcome(page_id=page_id, outcome="skipped", reason="concurrent_claim_in_progress"),
+    ))
+    retry_calls = []
+
+    def retry(**kwargs):
+        retry_calls.append(kwargs)
+        raise Retry()
+
+    monkeypatch.setattr(process_newspaper_page_task, "retry", retry)
+    task_args = dict(session_factory=session_context, storage=storage,
+                     engine=DeterministicMockOCREngine(), settings=cfg)
+    assert process_newspaper_page_task.run(str(page_id), **task_args)["status"] == "skipped"
+    process_newspaper_page_task.push_request(called_directly=False, retries=0)
+    try:
+        with pytest.raises(Retry):
+            process_newspaper_page_task.run(str(page_id), **task_args)
+    finally:
+        process_newspaper_page_task.pop_request()
+    assert retry_calls == [{"countdown": 1, "max_retries": 5}]
 
 
 def _make_synthetic_pdf(page_count: int = 5) -> bytes:
@@ -323,6 +356,8 @@ def test_l2_crash_window_recovery_lease_renewal_and_zero_fabricated_assets(pg16_
         NEWSPAPER_OCR_MAX_ATTEMPTS=3,
         NEWSPAPER_OUTBOX_RETRY_BASE_SECONDS=10,
         NEWSPAPER_OUTBOX_STALE_DISPATCH_SECONDS=30,
+        NEWSPAPER_PDF_RENDER_ENABLED=False,
+        NEWSPAPER_PDF_TEXT_EXTRACTION_ENABLED=False,
     )
     with Session(pg16_engine) as s:
         outcome, _ = _register_test_edition(s, storage, cfg, page_count=2)
