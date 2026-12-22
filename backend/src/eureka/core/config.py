@@ -90,6 +90,9 @@ class Settings(BaseSettings):
     JWT_SECRET_KEY: str = Field(default="dgipr_maha_command_center_secret_2026_key")
     JWT_ALGORITHM: str = Field(default="HS256")
     ACCESS_TOKEN_EXPIRE_MINUTES: int = Field(default=480)  # 8 hours
+    CORS_ALLOWED_ORIGINS: str = Field(
+        default="", description="Comma-separated trusted browser origins for production Newspaper deployments.",
+    )
 
     # WebAuthn (Face Lock / Biometrics - Zero biometric server storage)
     WEBAUTHN_RP_ID: str = Field(default="localhost", description="WebAuthn Relying Party ID")

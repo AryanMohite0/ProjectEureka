@@ -16,6 +16,15 @@ from eureka.models.enums import UserRole
 
 settings = get_settings()
 
+production_newspaper = settings.NEWSPAPER_PIPELINE_ENABLED and settings.ENVIRONMENT.strip().lower() in {
+    "production", "prod", "staging",
+}
+if production_newspaper:
+    signing_key = settings.JWT_SECRET_KEY.strip()
+    default_key = type(settings).model_fields["JWT_SECRET_KEY"].default
+    if len(signing_key) < 32 or signing_key == default_key:
+        raise RuntimeError("Newspaper deployment requires a private JWT signing secret of at least 32 characters.")
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -37,10 +46,14 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-# CORS middleware for secure command center dashboard access
+# Production Newspaper browser traffic uses the same-origin MCC proxy. Other
+# direct browser clients can be explicitly authorized with configured origins.
+allowed_origins = [origin.strip() for origin in settings.CORS_ALLOWED_ORIGINS.split(",") if origin.strip()]
+if production_newspaper and "*" in allowed_origins:
+    raise RuntimeError("Production Newspaper deployments cannot allow wildcard CORS origins.")
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=allowed_origins if production_newspaper or allowed_origins else ["*"],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -55,7 +68,9 @@ class DevTokenRequest(BaseModel):
 
 @app.post("/api/v1/auth/token", tags=["Auth & RBAC"])
 async def generate_dev_token(payload: DevTokenRequest):
-    """Generate signed JWT token for command center roles (Testing & Operator login)."""
+    """Generate a signed JWT for local development and testing."""
+    if settings.ENVIRONMENT.strip().lower() not in {"development", "dev", "test", "local"}:
+        raise HTTPException(status_code=404, detail="Not found")
     token = create_access_token(
         username=payload.username,
         role=payload.role,
