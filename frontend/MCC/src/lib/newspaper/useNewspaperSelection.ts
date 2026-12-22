@@ -128,7 +128,8 @@ export function useNewspaperSelection(enabled: boolean) {
       !state.selectedPublicationCode ||
       !state.dateExplicitlySelected ||
       !state.selectedPublishDate ||
-      !state.editionsLoaded
+      !state.editionsLoaded ||
+      state.pendingTargetEditionId !== null
     ) {
       return;
     }
@@ -210,6 +211,7 @@ export function useNewspaperSelection(enabled: boolean) {
     state.editionsTruncated,
     state.editions,
     state.lastDateLookupKey,
+    state.pendingTargetEditionId,
   ]);
 
   // 4. Load ordered edition details and processing status once per active edition ID.
@@ -306,6 +308,26 @@ export function useNewspaperSelection(enabled: boolean) {
     dispatch({ type: 'SELECT_PAGE', pageId });
   }, []);
 
+  const navigateToSearchResult = useCallback(
+    (target: {
+      publicationCode: string;
+      editionCode: string;
+      publishDate: string;
+      editionId: string;
+      pageId: string;
+    }) => {
+      dispatch({
+        type: 'NAVIGATE_TO_SEARCH_RESULT',
+        publicationCode: target.publicationCode,
+        editionCode: target.editionCode,
+        publishDate: target.publishDate,
+        editionId: target.editionId,
+        pageId: target.pageId,
+      });
+    },
+    []
+  );
+
   const retryPublications = useCallback(() => {
     setPubReloadKey((k) => k + 1);
   }, []);
@@ -330,6 +352,7 @@ export function useNewspaperSelection(enabled: boolean) {
     selectEditionCode,
     selectPublishDate,
     selectPage,
+    navigateToSearchResult,
     retryPublications,
     retryEditions,
     retryEditionDetail,

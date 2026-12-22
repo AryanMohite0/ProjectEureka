@@ -1,14 +1,22 @@
 'use client';
 
-import React from 'react';
+import React, { useEffect, useMemo } from 'react';
 import { MaterialIcon } from '@/components/shared/MaterialIcon';
 import { Skeleton } from '@/components/shared/Skeleton';
 import { useDashboardStore } from '@/stores/dashboardStore';
 import { formatDisplayDate } from '@/lib/newspaper/selection';
 import type { NewspaperUiError } from '@/lib/newspaper/selection';
 import { useNewspaperSelection } from '@/lib/newspaper/useNewspaperSelection';
+import { useNewspaperPageContent } from '@/lib/newspaper/useNewspaperPageContent';
+import { useNewspaperSearch } from '@/lib/newspaper/useNewspaperSearch';
+import type { NewspaperSearchHitDTO } from '@/lib/newspaper/types';
 import { NewspaperPageNavigation } from './NewspaperPageNavigation';
 import { NewspaperSelectionBar } from './NewspaperSelectionBar';
+import { NewspaperSearch } from './NewspaperSearch';
+import { NewspaperSearchResults } from './NewspaperSearchResults';
+import { NewspaperPageViewer } from './NewspaperPageViewer';
+import { NewspaperTextPanel } from './NewspaperTextPanel';
+import { NewspaperOperations } from './NewspaperOperations';
 
 interface ErrorPanelProps {
   error: NewspaperUiError;
@@ -56,15 +64,57 @@ export const NewspaperLiveBrowser: React.FC = () => {
     availableDates,
     selectedPublication,
     selectedEditionSummary,
+    selectedPage,
     handoff,
     selectPublication,
     selectEditionCode,
     selectPublishDate,
     selectPage,
+    navigateToSearchResult,
     retryPublications,
     retryEditions,
     retryEditionDetail,
   } = useNewspaperSelection(true);
+
+  const isAuthBlocked =
+    state.publicationsError?.kind === 'unauthenticated' ||
+    state.publicationsError?.kind === 'forbidden' ||
+    state.detailError?.kind === 'unauthenticated' ||
+    state.detailError?.kind === 'forbidden';
+
+  const contentEnabled =
+    !isAuthBlocked &&
+    !state.detailLoading &&
+    !state.detailError &&
+    Boolean(handoff?.editionId && handoff?.selectedPageId);
+
+  const { imageState, textState, switchVariant, retryImage, retryText } = useNewspaperPageContent({
+    enabled: contentEnabled,
+    editionId: contentEnabled ? (handoff?.editionId ?? null) : null,
+    pageId: contentEnabled ? (handoff?.selectedPageId ?? null) : null,
+    pageMeta: contentEnabled ? selectedPage : null,
+  });
+
+  const textStatus = textState.data?.status;
+  useEffect(() => {
+    if (!contentEnabled || textState.loading || textState.error || !textStatus) return;
+    if (['PENDING', 'QUEUED', 'PROCESSING', 'RETRY_ELIGIBLE', 'REMOTE_PENDING'].includes(textStatus)) {
+      const timer = window.setTimeout(retryText, 15000);
+      return () => window.clearTimeout(timer);
+    }
+    if (selectedPage?.status === 'REMOTE_PENDING' && ['COMPLETED', 'FAILED'].includes(textStatus)) {
+      retryEditionDetail();
+    }
+  }, [contentEnabled, selectedPage?.status, textState.loading, textState.error, textStatus,
+    retryText, retryEditionDetail]);
+
+  const search = useNewspaperSearch({
+    enabled: !isAuthBlocked,
+    activeEditionId: state.activeEditionId,
+    activePhysicalPageNumber: selectedPage?.physical_page_number ?? null,
+    publicationCode: state.selectedPublicationCode,
+    editionCode: state.selectedEditionCode,
+  });
 
   const handleRefresh = () => {
     if (!state.publicationsLoaded || state.publicationsError) {
@@ -75,12 +125,41 @@ export const NewspaperLiveBrowser: React.FC = () => {
     if (state.activeEditionId) {
       retryEditionDetail();
     }
+    if (contentEnabled) {
+      retryImage();
+      retryText();
+    }
   };
 
-  const hasEditionMatch = Boolean(selectedEditionSummary && state.activeEditionId);
+  const handleSelectSearchHit = (hit: NewspaperSearchHitDTO) => {
+    navigateToSearchResult({
+      publicationCode: hit.publication_code,
+      editionCode: hit.edition_code,
+      publishDate: hit.publish_date,
+      editionId: hit.edition_id,
+      pageId: hit.page_id,
+    });
+  };
+
+  const hasEditionMatch = Boolean(
+    (selectedEditionSummary && state.activeEditionId) ||
+      (state.pendingTargetEditionId && state.activeEditionId === state.pendingTargetEditionId)
+  );
+
+  // Only highlight exact matches when search actually ran in exact mode (not trigram fuzzy).
+  const activeHighlightQuery = useMemo(() => {
+    if (!search.state.submittedQuery || search.state.fuzzyApplied) {
+      return null;
+    }
+    return search.state.submittedQuery;
+  }, [search.state.submittedQuery, search.state.fuzzyApplied]);
 
   return (
-    <div className="p-4 sm:p-5 max-w-[1780px] w-full mx-auto space-y-4">
+    <div className="p-3 sm:p-5 max-w-[1780px] w-full min-w-0 mx-auto space-y-3.5 overflow-x-hidden">
+      {state.publicationsLoaded && !isAuthBlocked && (
+        <NewspaperOperations edition={selectedEditionSummary} page={selectedPage}
+          reload={handleRefresh} reloadPublications={retryPublications} mr={language === 'mr'} />
+      )}
       <NewspaperSelectionBar
         language={language}
         publications={state.publications}
@@ -100,6 +179,37 @@ export const NewspaperLiveBrowser: React.FC = () => {
         refreshDisabled={state.publicationsLoading || state.editionsLoading || state.detailLoading}
       />
 
+      {/* Search bar (explicit submission only; zero keystroke auto-querying) */}
+      {!state.publicationsError && (
+        <NewspaperSearch
+          language={language}
+          searchState={search.state}
+          hasActiveEdition={Boolean(state.activeEditionId)}
+          activePhysicalPageNumber={selectedPage?.physical_page_number ?? null}
+          onQueryChange={search.setQueryInput}
+          onScopeChange={search.setScope}
+          onArchiveFilterChange={search.setArchiveFilter}
+          onFuzzyChange={search.setFuzzy}
+          onDateFromChange={search.setDateFrom}
+          onDateToChange={search.setDateTo}
+          onSubmit={search.submitSearch}
+          onClear={search.clearSearch}
+        />
+      )}
+
+      {/* Search results remain visible across clicks so officers can review multiple hits */}
+      {!isAuthBlocked && (
+        <NewspaperSearchResults
+          language={language}
+          searchState={search.state}
+          activePageId={state.selectedPageId}
+          onSelectHit={handleSelectSearchHit}
+          onLoadMore={search.loadMore}
+          onRetrySearch={search.submitSearch}
+          onCloseResults={search.clearSearch}
+        />
+      )}
+
       {/* Publication error */}
       {state.publicationsError && (
         <ErrorPanel error={state.publicationsError} language={language} onRetry={retryPublications} />
@@ -118,7 +228,7 @@ export const NewspaperLiveBrowser: React.FC = () => {
             <p className="text-xs text-slate-500">
               {language === 'mr'
                 ? 'सध्या अधिकृत खात्यासाठी कोणतेही सक्रिय वृत्तपत्र नोंदवलेले नाही.'
-                : 'No active newspaper publications were returned by the backend.'}
+                : 'No active newspaper publications were returned.'}
             </p>
           </div>
         )}
@@ -166,15 +276,14 @@ export const NewspaperLiveBrowser: React.FC = () => {
       {/* Page inventory loading skeleton */}
       {state.detailLoading && (
         <div className="space-y-3" aria-busy="true">
-          <div className="bg-white rounded-xl border border-slate-200 p-3 flex items-center gap-2">
+          <div className="bg-white rounded-xl border border-slate-200 p-3 flex items-center gap-2 overflow-hidden">
             {Array.from({ length: 8 }).map((_, i) => (
-              <Skeleton key={i} className="h-8 w-10 rounded-lg" />
+              <Skeleton key={i} className="h-8 w-10 rounded-lg shrink-0" />
             ))}
           </div>
-          <div className="bg-white rounded-xl border border-slate-200 p-6 space-y-3">
-            <Skeleton className="h-5 w-64" />
-            <Skeleton className="h-4 w-96" />
-            <Skeleton className="h-24 w-full" />
+          <div className="grid grid-cols-1 lg:grid-cols-[minmax(0,1.45fr)_minmax(340px,1fr)] gap-3.5">
+            <Skeleton className="h-[520px] rounded-xl" />
+            <Skeleton className="h-[520px] rounded-xl" />
           </div>
         </div>
       )}
@@ -209,89 +318,25 @@ export const NewspaperLiveBrowser: React.FC = () => {
           </div>
         )}
 
-      {/* Clean Phase 5C handoff metadata panel (no mock broadsheet, image, OCR, search, or clipping) */}
+      {/* Reading workspace: Static image viewer + independent extracted text panel */}
       {!state.detailLoading && !state.detailError && handoff && (
-        <section
-          aria-label={language === 'mr' ? 'निवडलेल्या पृष्ठाचा तपशील' : 'Selected page metadata'}
-          className="bg-white rounded-xl border border-slate-200 p-5 shadow-2xs space-y-4"
-        >
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3">
-            <div>
-              <h2 className="text-base font-bold text-slate-900">
-                {handoff.publicationName} — {handoff.regionalEditionCode} —{' '}
-                {formatDisplayDate(handoff.publishDate, language)}
-              </h2>
-              <p className="text-xs text-slate-500 font-mono mt-0.5">
-                Physical Page #{handoff.physicalPageNumber}
-                {handoff.printedPageNumber ? ` • Printed: ${handoff.printedPageNumber}` : ''}
-                {handoff.supplementLabel ? ` • Supplement: ${handoff.supplementLabel}` : ''}
-                {handoff.isDoublePageSpread === true ? ' • Double-page spread' : ''}
-              </p>
-            </div>
-            <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono">
-              <span className="px-2 py-0.5 rounded bg-slate-100 text-slate-800 border border-slate-200">
-                Edition: {handoff.editionStatus}
-              </span>
-              <span className="px-2 py-0.5 rounded bg-slate-100 text-slate-800 border border-slate-200">
-                Page: {handoff.pageStatus}
-              </span>
-              {handoff.imagesReadyPages !== null && (
-                <span className="px-2 py-0.5 rounded bg-blue-50 text-blue-800 border border-blue-200">
-                  Images Ready: {handoff.imagesReadyPages}
-                </span>
-              )}
-            </div>
-          </div>
-
-          <dl className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
-            <div className="p-3 rounded-lg bg-slate-50 border border-slate-200">
-              <dt className="text-[10px] font-bold uppercase tracking-wider text-slate-500">
-                Edition ID
-              </dt>
-              <dd className="font-mono text-[11px] text-slate-800 break-all mt-1">{handoff.editionId}</dd>
-            </div>
-            <div className="p-3 rounded-lg bg-slate-50 border border-slate-200">
-              <dt className="text-[10px] font-bold uppercase tracking-wider text-slate-500">
-                Selected Page ID
-              </dt>
-              <dd className="font-mono text-[11px] text-slate-800 break-all mt-1">
-                {handoff.selectedPageId}
-              </dd>
-            </div>
-            <div className="p-3 rounded-lg bg-slate-50 border border-slate-200">
-              <dt className="text-[10px] font-bold uppercase tracking-wider text-slate-500">
-                Image &amp; OCR Availability
-              </dt>
-              <dd className="text-slate-800 font-semibold mt-1">
-                Image: {handoff.imageAvailable ? 'Available' : 'Unavailable'} • Text:{' '}
-                {handoff.ocrTextAvailable ? 'Available' : 'Unavailable'}
-              </dd>
-            </div>
-            <div className="p-3 rounded-lg bg-slate-50 border border-slate-200">
-              <dt className="text-[10px] font-bold uppercase tracking-wider text-slate-500">
-                Image Dimensions / SHA-256
-              </dt>
-              <dd className="font-mono text-[11px] text-slate-800 break-all mt-1">
-                {handoff.imageWidthPx !== null && handoff.imageHeightPx !== null
-                  ? `${handoff.imageWidthPx}×${handoff.imageHeightPx} px (${handoff.imageOrientation ?? '—'})`
-                  : handoff.imageAvailable
-                    ? 'On image load (5C headers)'
-                    : 'Unavailable'}{' '}
-                • {handoff.imageSha256 ? `${handoff.imageSha256.slice(0, 12)}…` : '—'} • Verified:{' '}
-                {handoff.accuracyVerified ? 'true' : 'false'}
-              </dd>
-            </div>
-          </dl>
-
-          <div className="rounded-lg border border-dashed border-slate-300 bg-slate-50 p-4 text-xs text-slate-600 flex items-center gap-2.5">
-            <MaterialIcon name="info" size="xs" className="text-slate-500 shrink-0" />
-            <span>
-              {language === 'mr'
-                ? 'पृष्ठ प्रतिमा दर्शक, ओसीआर मजकूर आणि शोध सुविधा फेज ५क मध्ये जोडली जाईल. कात्रण (Clipping) फेज ५ड मध्ये जोडले जाईल. येथे कोणतीही काल्पनिक (Mock) बातमी दाखवलेली नाही.'
-                : 'Static page image viewer, OCR text panel, and Marathi search integration are scheduled for Phase 5C; manual clipping is scheduled for Phase 5D. No mock newspaper content is displayed in live mode.'}
-            </span>
-          </div>
-        </section>
+        <div className="grid grid-cols-1 lg:grid-cols-[minmax(0,1.45fr)_minmax(340px,1fr)] gap-3.5 items-start min-w-0">
+          <NewspaperPageViewer
+            language={language}
+            handoff={handoff}
+            imageState={imageState}
+            onRetryImage={retryImage}
+            onSwitchVariant={switchVariant}
+          />
+          <NewspaperTextPanel
+            language={language}
+            handoff={handoff}
+            pageMeta={selectedPage}
+            textState={textState}
+            highlightQuery={activeHighlightQuery}
+            onRetryText={retryText}
+          />
+        </div>
       )}
     </div>
   );

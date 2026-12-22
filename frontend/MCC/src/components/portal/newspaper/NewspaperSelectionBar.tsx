@@ -61,14 +61,11 @@ export const NewspaperSelectionBar: React.FC<NewspaperSelectionBarProps> = ({
                 ? 'महाराष्ट्र राज्य दैनिक वृत्तपत्र व ई-पेपर दालन'
                 : 'State Daily Newspapers & Broadsheet Reader'}
             </span>
-            <span className="text-[10px] font-mono uppercase tracking-wider px-2 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200 whitespace-nowrap shrink-0 leading-tight">
-              {language === 'mr' ? 'थेट निवड (फेज ५ब)' : 'Live Browse (5B)'}
-            </span>
           </h1>
           <p className="text-xs text-slate-500 mt-0.5">
             {language === 'mr'
-              ? 'प्रकाशक, विभागीय आवृत्ती, दिनांक आणि पृष्ठ क्रमांक अधिकृत सर्व्हरमधून निवडा'
-              : 'Select publication, regional edition, publication date, and physical page from live backend'}
+              ? 'वृत्तपत्र, विभागीय आवृत्ती, दिनांक आणि पृष्ठ क्रमांक निवडून मूळ प्रत व मजकूर वाचा'
+              : 'Browse regional newspaper editions, inspect rendered pages, read extracted text, and search content'}
           </p>
         </div>
 

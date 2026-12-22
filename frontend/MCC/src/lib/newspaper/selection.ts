@@ -161,6 +161,9 @@ export interface NewspaperSelectionState {
   lastDateLookupKey: string | null;
 
   activeEditionId: string | null;
+  /** Target edition/page requested by clicking a search result (consumed once on DETAIL_LOAD_SUCCESS). */
+  pendingTargetEditionId: string | null;
+  pendingTargetPageId: string | null;
   editionDetail: NewspaperEditionDetailDTO | null;
   processingStatus: NewspaperProcessingStatusDTO | null;
   detailLoading: boolean;
@@ -189,6 +192,8 @@ export function createInitialSelectionState(): NewspaperSelectionState {
     dateLookupError: null,
     lastDateLookupKey: null,
     activeEditionId: null,
+    pendingTargetEditionId: null,
+    pendingTargetPageId: null,
     editionDetail: null,
     processingStatus: null,
     detailLoading: false,
@@ -234,7 +239,15 @@ export type NewspaperSelectionAction =
       processingStatus: NewspaperProcessingStatusDTO | null;
     }
   | { type: 'DETAIL_LOAD_ERROR'; editionId: string; error: NewspaperUiError }
-  | { type: 'SELECT_PAGE'; pageId: string };
+  | { type: 'SELECT_PAGE'; pageId: string }
+  | {
+      type: 'NAVIGATE_TO_SEARCH_RESULT';
+      publicationCode: string;
+      editionCode: string;
+      publishDate: string;
+      editionId: string;
+      pageId: string;
+    };
 
 const MONTHS_EN = [
   'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
@@ -434,6 +447,27 @@ export function classifyNewspaperError(err: unknown): NewspaperUiError {
         canRetry: false,
       };
     }
+    if (err.errorCode === 'ASSET_UNAVAILABLE') {
+      return {
+        kind: 'not_found',
+        status: err.status,
+        errorCode: err.errorCode,
+        message: 'Rendered page image is not yet available.',
+        canRetry: true,
+      };
+    }
+    if (err.errorCode === 'PREVIEW_UNAVAILABLE' || err.errorCode === 'PREVIEW_CORRUPT') {
+      return {
+        kind: 'not_found',
+        status: err.status,
+        errorCode: err.errorCode,
+        message:
+          err.errorCode === 'PREVIEW_CORRUPT'
+            ? 'Preview image failed integrity verification. Load the original image instead.'
+            : 'Preview image is not available for this page.',
+        canRetry: false,
+      };
+    }
     if (err.status === 404) {
       return {
         kind: 'not_found',
@@ -548,6 +582,8 @@ function clearEditionDetail(state: NewspaperSelectionState): NewspaperSelectionS
   return {
     ...state,
     activeEditionId: null,
+    pendingTargetEditionId: null,
+    pendingTargetPageId: null,
     editionDetail: null,
     processingStatus: null,
     detailLoading: false,
@@ -655,7 +691,23 @@ export function newspaperSelectionReducer(
         return state;
       }
       const merged = mergeEditionsUnique([], action.editions);
+      const hasPinnedTarget =
+        state.pendingTargetEditionId !== null &&
+        state.activeEditionId === state.pendingTargetEditionId;
+
       if (merged.length === 0) {
+        if (hasPinnedTarget) {
+          return {
+            ...state,
+            editions: [],
+            editionsLoading: false,
+            editionsError: null,
+            editionsLoaded: true,
+            editionsTruncated: action.truncated,
+            dateLookupLoading: false,
+            dateLookupError: null,
+          };
+        }
         return {
           ...clearEditionDetail(state),
           editions: [],
@@ -668,6 +720,19 @@ export function newspaperSelectionReducer(
           dateLookupLoading: false,
           dateLookupError: null,
           lastDateLookupKey: null,
+        };
+      }
+
+      if (hasPinnedTarget) {
+        return {
+          ...state,
+          editions: merged,
+          editionsLoading: false,
+          editionsError: null,
+          editionsLoaded: true,
+          editionsTruncated: action.truncated,
+          dateLookupLoading: false,
+          dateLookupError: null,
         };
       }
 
@@ -886,18 +951,26 @@ export function newspaperSelectionReducer(
         return state;
       }
       const orderedPages = sortPagesNumerically(action.detail.pages);
-      const nextPageId = resolvePageSelectionAfterEditionLoad(
-        orderedPages,
-        state.editionDetail?.edition.edition_id === action.editionId
+      const isPendingTarget = state.pendingTargetEditionId === action.editionId;
+      const preferredPageId = isPendingTarget
+        ? state.pendingTargetPageId
+        : state.editionDetail?.edition.edition_id === action.editionId
           ? state.selectedPageId
-          : null
-      );
+          : null;
+      const nextPageId = resolvePageSelectionAfterEditionLoad(orderedPages, preferredPageId);
+      const editionSummary = action.detail.edition;
+      const mergedEditions = state.editions.some((e) => e.edition_id === editionSummary.edition_id)
+        ? state.editions
+        : mergeEditionsUnique(state.editions, [editionSummary]);
       return {
         ...state,
+        editions: mergedEditions,
         editionDetail: {
-          edition: action.detail.edition,
+          edition: editionSummary,
           pages: orderedPages,
         },
+        pendingTargetEditionId: isPendingTarget ? null : state.pendingTargetEditionId,
+        pendingTargetPageId: isPendingTarget ? null : state.pendingTargetPageId,
         processingStatus: action.processingStatus,
         detailLoading: false,
         detailError: null,
@@ -912,6 +985,8 @@ export function newspaperSelectionReducer(
       }
       return {
         ...state,
+        pendingTargetEditionId: null,
+        pendingTargetPageId: null,
         editionDetail: null,
         processingStatus: null,
         detailLoading: false,
@@ -926,7 +1001,49 @@ export function newspaperSelectionReducer(
       }
       return {
         ...state,
+        pendingTargetEditionId: null,
+        pendingTargetPageId: null,
         selectedPageId: action.pageId,
+      };
+    }
+
+    case 'NAVIGATE_TO_SEARCH_RESULT': {
+      // Same edition already loaded: switch page directly without re-fetching edition details.
+      if (
+        state.editionDetail?.edition.edition_id === action.editionId &&
+        state.pages.some((p) => p.page_id === action.pageId)
+      ) {
+        return {
+          ...state,
+          selectedPublicationCode: action.publicationCode,
+          selectedEditionCode: action.editionCode,
+          selectedPublishDate: action.publishDate,
+          dateExplicitlySelected: true,
+          pendingTargetEditionId: null,
+          pendingTargetPageId: null,
+          selectedPageId: action.pageId,
+        };
+      }
+
+      const pubChanged = action.publicationCode !== state.selectedPublicationCode;
+      return {
+        ...clearEditionDetail(state),
+        selectedPublicationCode: action.publicationCode,
+        editions: pubChanged ? [] : state.editions,
+        editionsLoading: pubChanged ? true : state.editionsLoading,
+        editionsError: null,
+        editionsLoaded: pubChanged ? false : state.editionsLoaded,
+        editionsTruncated: pubChanged ? false : state.editionsTruncated,
+        selectedEditionCode: action.editionCode,
+        selectedPublishDate: action.publishDate,
+        dateExplicitlySelected: true,
+        dateLookupLoading: false,
+        dateLookupError: null,
+        lastDateLookupKey: `${action.publicationCode}|${action.editionCode}|${action.publishDate}`,
+        activeEditionId: action.editionId,
+        pendingTargetEditionId: action.editionId,
+        pendingTargetPageId: action.pageId,
+        detailLoading: true,
       };
     }
   }

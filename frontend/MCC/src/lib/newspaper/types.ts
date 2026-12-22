@@ -53,6 +53,8 @@ export interface NewspaperPageMetadataDTO {
   status: string;
   image_available: boolean;
   image_sha256: string | null;
+  preview_available?: boolean;
+  preview_content_type?: string | null;
   ocr_text_available: boolean;
   extraction_method: string | null;
   ocr_engine: string | null;
@@ -226,6 +228,8 @@ export interface NewspaperUploadResult {
   data: NewspaperUploadAcceptedDTO;
 }
 
+export type NewspaperImageVariant = 'original' | 'preview';
+
 /** Authenticated binary image retrieval result with verified response headers. */
 export interface NewspaperPageImageResult {
   blob: Blob;
@@ -238,6 +242,11 @@ export interface NewspaperPageImageResult {
   physicalPageNumber: number | null;
   imageWidthPx: number | null;
   imageHeightPx: number | null;
+  representation: NewspaperImageVariant;
+  originalSha256: string | null;
+  originalWidthPx: number | null;
+  originalHeightPx: number | null;
+  previewAvailable: boolean;
 }
 
 /** Structured transport/HTTP error raised by the Newspaper typed client. */

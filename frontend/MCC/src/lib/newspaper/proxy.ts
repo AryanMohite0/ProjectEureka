@@ -3,7 +3,7 @@
  *
  * Security invariants:
  * - Strictly feature-gated (`NEWSPAPER_INTEGRATION_ENABLED === 'true'`, default disabled).
- * - Explicit allowlist of exactly 11 Phase 4E `(method, path)` routes (static `editions/upload`
+ * - Explicit allowlist of Newspaper `(method, path)` routes (static `editions/upload`
  *   matched before dynamic `editions/{uuid}`). Rejects arbitrary paths, traversal, and methods.
  * - Never defaults to `admin`, never trusts unsigned `maha_auth_user`, never hardcodes JWT secrets,
  *   and never calls unauthenticated dev token minting (`/api/v1/auth/token`).
@@ -28,6 +28,7 @@ import {
 import type { NewspaperAPIErrorDTO } from './types';
 
 export type NewspaperRouteKind =
+  | 'operations'
   | 'publications'
   | 'editions'
   | 'edition_upload'
@@ -105,6 +106,7 @@ const EDITIONS_QUERY_PARAMS: ReadonlySet<string> = new Set([
   'offset',
 ]);
 const PAGES_QUERY_PARAMS: ReadonlySet<string> = new Set(['limit', 'offset']);
+const IMAGE_QUERY_PARAMS: ReadonlySet<string> = new Set(['variant']);
 const SEARCH_QUERY_PARAMS: ReadonlySet<string> = new Set([
   'q',
   'publication_code',
@@ -134,6 +136,11 @@ const SAFE_IMAGE_RESPONSE_HEADERS = [
   'x-physical-page-number',
   'x-image-width-px',
   'x-image-height-px',
+  'x-image-representation',
+  'x-original-image-sha256',
+  'x-original-image-width-px',
+  'x-original-image-height-px',
+  'x-preview-available',
 ] as const;
 
 const STRICT_ROLE_MAP: Readonly<Record<string, 'DG State Admin' | 'District Collector' | 'DIO Desk'>> = {
@@ -231,10 +238,10 @@ export function matchNewspaperRoute(segments: readonly string[]): MatchedNewspap
 
   const [s0, s1, s2, s3, s4] = segments;
 
-  if (segments.length === 1 && s0 === 'publications') {
+  if (segments.length === 1 && (s0 === 'publications' || s0 === 'operations')) {
     return {
-      kind: 'publications',
-      upstreamPath: `${NEWSPAPER_UPSTREAM_PREFIX}/publications`,
+      kind: s0,
+      upstreamPath: `${NEWSPAPER_UPSTREAM_PREFIX}/${s0}`,
       allowedMethods: ['GET'],
       allowedQueryParams: EMPTY_QUERY_SET,
     };
@@ -309,7 +316,7 @@ export function matchNewspaperRoute(segments: readonly string[]): MatchedNewspap
           kind: 'page_image',
           upstreamPath: `${NEWSPAPER_UPSTREAM_PREFIX}/editions/${editionId}/pages/${pageId}/image`,
           allowedMethods: ['GET'],
-          allowedQueryParams: EMPTY_QUERY_SET,
+          allowedQueryParams: IMAGE_QUERY_PARAMS,
         };
       }
       if (segments.length === 5 && s4 === 'text') {

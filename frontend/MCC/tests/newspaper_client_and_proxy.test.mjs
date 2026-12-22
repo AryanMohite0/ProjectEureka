@@ -51,6 +51,7 @@ const {
 } = await import(configUrl);
 const {
   getEditionDetails,
+  getOperations,
   getPageImage,
   getPageImageUrl,
   getPageMetadata,
@@ -189,6 +190,20 @@ describe('Phase 5A L1 — Config, Feature Flags & Canonical Constants', () => {
 });
 
 describe('Phase 5A L1 — Proxy Route Allowlist & Path Traversal Defenses', () => {
+  it('reads management capabilities through the GET-only operations route', async () => {
+    const route = matchNewspaperRoute(['operations']);
+    assert.deepEqual(route.allowedMethods, ['GET']);
+    assert.equal(route.upstreamPath, '/api/v1/newspaper/operations');
+    assert.equal(route.allowedQueryParams.size, 0);
+    assert.equal(matchNewspaperRoute(['operations', 'secrets']), null);
+    const result = await getOperations({ fetchImpl: async (url, init) => {
+      assert.equal(String(url), '/api/newspaper/operations');
+      assert.equal(init.method, 'GET');
+      return Response.json({ can_manage: false });
+    } });
+    assert.deepEqual(result, { can_manage: false });
+  });
+
   it('matches all 11 Phase 4E routes and checks static upload before dynamic UUID', () => {
     assert.equal(matchNewspaperRoute(['publications'])?.kind, 'publications');
     assert.equal(matchNewspaperRoute(['editions'])?.kind, 'editions');

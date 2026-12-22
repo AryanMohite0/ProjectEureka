@@ -23,6 +23,7 @@ import type {
   NewspaperAPIErrorDTO,
   NewspaperEditionDetailDTO,
   NewspaperEditionSummaryDTO,
+  NewspaperImageVariant,
   NewspaperListEditionsParams,
   NewspaperListPagesParams,
   NewspaperPageImageResult,
@@ -287,6 +288,20 @@ function stripEtagQuotes(etag: string | null): string | null {
   return /^[0-9a-f]{64}$/i.test(cleaned) ? cleaned.toLowerCase() : null;
 }
 
+export interface NewspaperOperations {
+  can_manage: boolean;
+  sftp_enabled?: boolean;
+  last_sftp_receipt?: string;
+  last_upload?: string;
+}
+
+export async function getOperations(options?: NewspaperRequestOptions) {
+  return (await requestJson<NewspaperOperations>(
+    buildUrl(options?.basePath, '/operations'), { method: 'GET' }, options,
+    NEWSPAPER_DEFAULT_TIMEOUT_MS, true
+  )).data;
+}
+
 /** 1. List active newspaper publications (`GET /api/newspaper/publications`). */
 export async function listPublications(
   options?: NewspaperRequestOptions
@@ -414,25 +429,30 @@ export async function getPageMetadata(
 export function getPageImageUrl(
   editionId: string,
   pageId: string,
-  basePath?: string
+  basePath?: string,
+  variant?: NewspaperImageVariant
 ): string {
   const eId = assertUuid(editionId, 'edition_id');
   const pId = assertUuid(pageId, 'page_id');
+  const query = variant === 'preview' ? new URLSearchParams({ variant: 'preview' }) : undefined;
   return buildUrl(
     basePath,
-    `/editions/${encodeURIComponent(eId)}/pages/${encodeURIComponent(pId)}/image`
+    `/editions/${encodeURIComponent(eId)}/pages/${encodeURIComponent(pId)}/image`,
+    query
   );
 }
 
-/** 7. Fetch authenticated full-resolution page image bytes and metadata headers. */
+/** 7. Fetch authenticated page image bytes (`original` or `preview`) and metadata headers. */
 export async function getPageImage(
   editionId: string,
   pageId: string,
-  options?: NewspaperRequestOptions
+  options?: NewspaperRequestOptions & { variant?: NewspaperImageVariant }
 ): Promise<NewspaperPageImageResult> {
-  const url = getPageImageUrl(editionId, pageId, options?.basePath);
+  const requestedVariant: NewspaperImageVariant =
+    options?.variant === 'preview' ? 'preview' : 'original';
+  const url = getPageImageUrl(editionId, pageId, options?.basePath, requestedVariant);
   const headers = new Headers(options?.headers);
-  headers.set('Accept', 'image/png, image/jpeg, image/tiff, application/octet-stream');
+  headers.set('Accept', 'image/webp, image/png, image/jpeg, image/tiff, application/octet-stream');
 
   const response = await executeFetch(
     url,
@@ -458,6 +478,15 @@ export async function getPageImage(
 
   const blob = await response.blob();
   const etag = response.headers.get('etag');
+  const rawRep = (response.headers.get('x-image-representation') || '').trim().toLowerCase();
+  const representation: NewspaperImageVariant =
+    rawRep === 'preview' ? 'preview' : rawRep === 'original' ? 'original' : requestedVariant;
+  const rawOrigSha = (response.headers.get('x-original-image-sha256') || '').trim().toLowerCase();
+  const deliveredWidth = parseOptionalIntHeader(response.headers.get('x-image-width-px'));
+  const deliveredHeight = parseOptionalIntHeader(response.headers.get('x-image-height-px'));
+  const origWidth = parseOptionalIntHeader(response.headers.get('x-original-image-width-px'));
+  const origHeight = parseOptionalIntHeader(response.headers.get('x-original-image-height-px'));
+  const rawPreviewAvail = (response.headers.get('x-preview-available') || '').trim().toLowerCase();
 
   return {
     blob,
@@ -468,8 +497,17 @@ export async function getPageImage(
     sha256: stripEtagQuotes(etag),
     xContentTypeOptions: response.headers.get('x-content-type-options'),
     physicalPageNumber: parseOptionalIntHeader(response.headers.get('x-physical-page-number')),
-    imageWidthPx: parseOptionalIntHeader(response.headers.get('x-image-width-px')),
-    imageHeightPx: parseOptionalIntHeader(response.headers.get('x-image-height-px')),
+    imageWidthPx: deliveredWidth,
+    imageHeightPx: deliveredHeight,
+    representation,
+    originalSha256: /^[0-9a-f]{64}$/.test(rawOrigSha)
+      ? rawOrigSha
+      : representation === 'original'
+        ? stripEtagQuotes(etag)
+        : null,
+    originalWidthPx: origWidth ?? (representation === 'original' ? deliveredWidth : null),
+    originalHeightPx: origHeight ?? (representation === 'original' ? deliveredHeight : null),
+    previewAvailable: rawPreviewAvail === 'true' || representation === 'preview',
   };
 }
 
