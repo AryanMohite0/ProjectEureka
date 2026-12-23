@@ -796,7 +796,7 @@ class NewspaperReadService:
                 metadata=trusted_meta or None,
             )
             outcome = NewspaperAcquisitionService(settings=self.settings).register_bundle(
-                session, storage, bundle
+                session, storage, bundle, process_after=req.process_after
             )
         except DuplicateEditionConflictError as exc:
             raise NewspaperServiceError(str(exc), error_code="CONFLICT", http_status=409) from exc

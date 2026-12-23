@@ -610,6 +610,7 @@ describe('Phase 5A L1 — Typed Newspaper API Client (Mocked Fetch)', () => {
         });
       }
       if (String(url).endsWith('/editions/upload')) {
+        assert.equal(init?.body.get('process_after'), '2026-12-13T12:00:00.000Z');
         return new Response(
           JSON.stringify({
             edition_id: EDITION_ID,
@@ -668,6 +669,7 @@ describe('Phase 5A L1 — Typed Newspaper API Client (Mocked Fetch)', () => {
         edition_code: 'mumbai-city',
         publish_date: '2026-12-13',
         filename: 'lokmat.pdf',
+        process_after: '2026-12-13T12:00:00.000Z',
         file: new Blob(['%PDF-1.4\n%%EOF'], { type: 'application/pdf' }),
       },
       opts

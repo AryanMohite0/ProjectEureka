@@ -1272,3 +1272,83 @@ def test_pg16_expired_lease_recovery_stale_isolation_partial_failure_and_rerun(
         assert p2_done.edition_status == NewspaperEditionStatus.COMPLETED.value
         assert len(render_backend.calls) == renders_before
         s.commit()
+
+
+def test_gpu_capacity_keeps_long_batch_pending_until_worker_is_available(tmp_path: Path) -> None:
+    engine = _new_sqlite_engine()
+    storage = LocalNewspaperStorage(tmp_path / "gpu_backlog")
+    cfg = Settings(
+        NEWSPAPER_PIPELINE_ENABLED=True,
+        NEWSPAPER_STORAGE_ROOT=str(storage.root_dir),
+        NEWSPAPER_OUTBOX_MAX_IN_FLIGHT=1,
+        NEWSPAPER_OUTBOX_STALE_DISPATCH_SECONDS=120,
+        NEWSPAPER_OCR_LEASE_SECONDS=900,
+    )
+    dispatcher = NewspaperOutboxDispatcher()
+    processor = NewspaperPageProcessor()
+    start = datetime.now(timezone.utc) + timedelta(minutes=1)
+    with Session(engine) as session:
+        for _ in range(20):
+            _seed_sqlite_edition(session, storage, page_count=3)
+        _seed_sqlite_edition(session, storage, page_count=26)
+        jobs = session.scalars(select(NewspaperJobOutbox).order_by(NewspaperJobOutbox.created_at)).all()
+        job_ids = [job.id for job in jobs]
+        for job in jobs:
+            job.available_at = start
+        session.commit()
+        assert dispatcher.dispatch_pending_jobs(
+            session, publisher=lambda *_: pytest.fail("Scheduled job published early"),
+            settings=cfg, now=start - timedelta(seconds=1),
+        ).dispatched_jobs == 0
+        for index in range(len(job_ids)):
+            now = start + timedelta(minutes=index * 5)
+            published = []
+            assert dispatcher.dispatch_pending_jobs(
+                session, publisher=lambda job, tid: (published.append(job.id) or tid),
+                settings=cfg, now=now,
+            ).dispatched_jobs == 1
+            job = session.get(NewspaperJobOutbox, published[0])
+            request, token, early = processor.claim_page(
+                session, page_id=job.page_id, job_id=job.id, worker_id="gpu-test", settings=cfg, now=now,
+            )
+            assert request is not None and token is not None and early is None
+            session.commit()
+            later = now + timedelta(minutes=4)
+            assert dispatcher.dispatch_pending_jobs(
+                session, publisher=lambda *_: pytest.fail("GPU capacity exceeded"), settings=cfg, now=later,
+            ).dispatched_jobs == 0
+            recovery = recover_expired_leases_and_dispatches(session, settings=cfg, now=later)
+            assert recovery.stale_dispatches_failed == 0
+            assert recovery.stale_dispatches_requeued == 0
+            # Simulate the completion transaction without GPU inference.
+            page = session.get(NewspaperPage, job.page_id)
+            page.status = NewspaperPageStatus.COMPLETED.value
+            job.status = NewspaperOutboxStatus.PROCESSED.value
+            session.commit()
+        assert all(session.get(NewspaperJobOutbox, job_id).attempts == 1 for job_id in job_ids)
+
+
+def test_registration_persists_scheduled_dispatch_time(tmp_path: Path) -> None:
+    from eureka.newspaper.repositories import persist_edition_bundle_with_assets
+
+    engine = _new_sqlite_engine()
+    storage = LocalNewspaperStorage(tmp_path / "scheduled_upload")
+    scheduled = datetime.now(timezone.utc) + timedelta(hours=2)
+    cfg = Settings(NEWSPAPER_PIPELINE_ENABLED=True, NEWSPAPER_STORAGE_ROOT=str(storage.root_dir),
+                   NEWSPAPER_OUTBOX_MAX_IN_FLIGHT=1)
+    with Session(engine) as session:
+        _, _, jobs = persist_edition_bundle_with_assets(
+            session, storage, publication_code="lokmat", publication_name="Lokmat",
+            edition_code="pune", publish_date=date(2026, 12, 23), source_type="direct_upload",
+            original_payload=_make_synthetic_pdf(2), expected_page_count=2, process_after=scheduled,
+        )
+        assert len(jobs) == 2
+        session.commit()
+        dispatcher = NewspaperOutboxDispatcher()
+        assert dispatcher.dispatch_pending_jobs(
+            session, settings=cfg, publisher=lambda *_: pytest.fail("Published before scheduled time"),
+            now=scheduled - timedelta(seconds=1),
+        ).dispatched_jobs == 0
+        assert dispatcher.dispatch_pending_jobs(
+            session, settings=cfg, publisher=lambda _, task_id: task_id, now=scheduled,
+        ).dispatched_jobs == 1

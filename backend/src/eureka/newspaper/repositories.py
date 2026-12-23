@@ -235,6 +235,7 @@ def persist_edition_bundle_with_assets(
     expected_page_count: Optional[int] = None,
     source_reference: Optional[str] = None,
     metadata_json: Optional[Dict[str, Any]] = None,
+    process_after: Optional[datetime] = None,
 ) -> Tuple[NewspaperEdition, List[NewspaperPage], List[NewspaperJobOutbox]]:
     """Persist assets to private storage and atomically register edition, pages, and outbox jobs.
 
@@ -313,6 +314,7 @@ def persist_edition_bundle_with_assets(
                 edition_id=edition.id,
                 page_id=page.id,
                 job_type="PAGE_OCR",
+                available_at=process_after,
                 payload={
                     "edition_id": str(edition.id),
                     "page_id": str(page.id),

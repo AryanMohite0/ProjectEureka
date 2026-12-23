@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import uuid
 from dataclasses import dataclass
+from datetime import datetime
 from typing import List, Optional, Tuple
 
 from sqlalchemy.orm import Session
@@ -49,6 +50,8 @@ class NewspaperAcquisitionService:
         session: Session,
         storage: LocalNewspaperStorage,
         bundle: EditionBundle,
+        *,
+        process_after: Optional[datetime] = None,
     ) -> AcquisitionOutcome:
         """Persist one validated EditionBundle idempotently inside the caller's session/transaction.
 
@@ -105,6 +108,7 @@ class NewspaperAcquisitionService:
             page_images=page_images or None,
             expected_page_count=bundle.expected_page_count,
             source_reference=bundle.source_reference,
+            process_after=process_after,
             metadata_json={**bundle.metadata, "page_inventory": [
                 {
                     "page_number": item.page_number,

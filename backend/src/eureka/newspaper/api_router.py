@@ -14,7 +14,7 @@ Design invariants:
 from __future__ import annotations
 
 import uuid
-from datetime import date
+from datetime import date, datetime
 from typing import Generator, List, Optional
 
 from fastapi import APIRouter, Depends, File, Form, Query, Response, UploadFile, status
@@ -238,6 +238,7 @@ def upload_edition_endpoint(
     edition_code: str = Form(..., min_length=1, max_length=64),
     publish_date: date = Form(...),
     source_reference: Optional[str] = Form(default=None, max_length=512),
+    process_after: Optional[str] = Form(default=None, max_length=40),
     file: UploadFile = File(...),
     current_user: TokenData = Depends(get_current_user),
     session: Session = Depends(get_newspaper_db),
@@ -258,6 +259,14 @@ def upload_edition_endpoint(
 
         payload = _read_bounded_upload(file, max_bytes=DEFAULT_MAX_UPLOAD_BYTES)
         storage = LocalNewspaperStorage.from_settings(settings, require_feature_enabled=True)
+        scheduled_at = None
+        if process_after:
+            try:
+                scheduled_at = datetime.fromisoformat(process_after)
+                if scheduled_at.utcoffset() is None:
+                    raise ValueError("timezone required")
+            except ValueError:
+                return _error_response("VALIDATION_ERROR", "process_after must be an ISO timestamp with timezone.", 400)
         req = NewspaperUploadRequestDTO(
             publication_code=publication_code,
             publication_name=publication_name,
@@ -266,6 +275,7 @@ def upload_edition_endpoint(
             filename=file.filename or "",
             payload=payload,
             source_reference=source_reference,
+            process_after=scheduled_at,
         )
         dto = service.upload_edition(
             session,

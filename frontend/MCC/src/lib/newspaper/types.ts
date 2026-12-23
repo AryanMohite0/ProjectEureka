@@ -220,6 +220,7 @@ export interface NewspaperUploadRequest {
   file: Blob;
   filename: string;
   source_reference?: string | null;
+  process_after?: string;
 }
 
 /** Upload result including HTTP status (`202` created or `200` idempotent duplicate). */

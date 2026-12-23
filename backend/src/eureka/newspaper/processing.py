@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any, Callable, List, Optional, Sequence, Set, Tuple, Union
 
-from sqlalchemy import select, update
+from sqlalchemy import func, or_, select, text, update
 from sqlalchemy.orm import Session
 
 if TYPE_CHECKING:
@@ -313,6 +313,21 @@ class NewspaperOutboxDispatcher:
         cfg = require_newspaper_pipeline_enabled(settings)
         curr_now = _utc_now(now)
         limit = batch_size or cfg.NEWSPAPER_OUTBOX_BATCH_SIZE
+        if cfg.NEWSPAPER_OUTBOX_MAX_IN_FLIGHT:
+            # Serialize capacity checks across dispatchers for the shared OCR queue.
+            # The database retains the backlog, so waiting pages have no dispatch deadline.
+            if session.get_bind().dialect.name == "postgresql":
+                session.execute(text("SELECT pg_advisory_xact_lock(623419, 1)"))
+            dispatched_pages = select(NewspaperJobOutbox.page_id).where(
+                NewspaperJobOutbox.status == NewspaperOutboxStatus.DISPATCHED.value,
+            )
+            in_flight = session.scalar(select(func.count()).select_from(NewspaperPage).where(or_(
+                NewspaperPage.status == NewspaperPageStatus.PROCESSING.value,
+                NewspaperPage.id.in_(dispatched_pages),
+            ))) or 0
+            limit = min(limit, cfg.NEWSPAPER_OUTBOX_MAX_IN_FLIGHT - in_flight)
+            if limit <= 0:
+                return DispatchSummary(0, 0, 0, 0, 0, 0)
 
         stmt = select(NewspaperJobOutbox).where(
             NewspaperJobOutbox.status == NewspaperOutboxStatus.PENDING.value,

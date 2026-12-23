@@ -92,6 +92,7 @@ services:
     environment:
       <<: [*newspaper-db, *newspaper-flags]
       NEWSPAPER_WORKER_ROLE: control
+      NEWSPAPER_OUTBOX_MAX_IN_FLIGHT: "1"
       NEWSPAPER_SFTP_HOST: ${NEWSPAPER_SFTP_HOST:-}
       NEWSPAPER_SFTP_PORT: ${NEWSPAPER_SFTP_PORT:-22}
       NEWSPAPER_SFTP_USERNAME: ${NEWSPAPER_SFTP_USERNAME:-}

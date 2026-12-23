@@ -257,10 +257,11 @@ def test_l2_l3_http_full_workflows_auth_search_image_upload_retry(tmp_path: Path
 
         # 4. Upload 12-page edition using alias `lokmat_marathi` -> canonicalizes to `lokmat` (202 Created)
         pdf12 = _make_pdf_bytes(12, tag=f"p4e-12p-{uuid.uuid4().hex}".encode())
+        scheduled = datetime.now(IST_TZ) + timedelta(hours=2)
         r_up = client.post(
             "/api/v1/newspaper/editions/upload",
             headers=adm_hdr,
-            data={"publication_code": "lokmat_marathi", "publication_name": "लोकमत", "edition_code": "mumbai-city", "publish_date": today_ist.isoformat()},
+            data={"publication_code": "lokmat_marathi", "publication_name": "लोकमत", "edition_code": "mumbai-city", "publish_date": today_ist.isoformat(), "process_after": scheduled.isoformat()},
             files={"file": ("lokmat_12p.pdf", pdf12, "application/pdf")},
         )
         assert r_up.status_code == 202, r_up.text
@@ -268,6 +269,12 @@ def test_l2_l3_http_full_workflows_auth_search_image_upload_retry(tmp_path: Path
         assert up_json["publication_code"] == "lokmat" and up_json["page_count"] == 12 and up_json["created"] is True
         ed_id = uuid.UUID(up_json["edition_id"])
         created_ed_ids.append(ed_id)
+        with SessionLocal() as session:
+            available_times = session.execute(text(
+                "SELECT available_at FROM newspaper_job_outbox WHERE edition_id = :edition"
+            ), {"edition": ed_id}).scalars().all()
+            assert len(available_times) == 12
+            assert all(value == scheduled for value in available_times)
 
         # Duplicate upload via canonical slug `lokmat` -> idempotent 200 (zero new edition/jobs!)
         r_dup = client.post(

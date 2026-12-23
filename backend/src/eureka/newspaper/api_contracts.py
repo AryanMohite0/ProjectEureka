@@ -16,7 +16,7 @@ import uuid
 from datetime import date, datetime
 from typing import List, Optional
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 
 
 class NewspaperOperationsDTO(BaseModel):
@@ -200,6 +200,7 @@ class NewspaperUploadRequestDTO(BaseModel):
     publish_date: date
     filename: str = Field(min_length=1, max_length=255)
     payload: bytes = Field(min_length=1)
+    process_after: Optional[AwareDatetime] = None
     source_reference: Optional[str] = Field(default=None, max_length=512)
 
 

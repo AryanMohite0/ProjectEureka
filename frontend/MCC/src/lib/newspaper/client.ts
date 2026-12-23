@@ -608,6 +608,7 @@ export async function uploadEdition(
   formData.set('publication_name', pubName);
   formData.set('edition_code', edCode);
   formData.set('publish_date', pubDate);
+  if (input.process_after) formData.set('process_after', input.process_after);
   if (input.source_reference !== undefined && input.source_reference !== null && input.source_reference.trim() !== '') {
     formData.set('source_reference', input.source_reference.trim());
   }

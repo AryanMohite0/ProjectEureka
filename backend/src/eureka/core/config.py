@@ -143,6 +143,10 @@ class Settings(BaseSettings):
         default=20,
         description="Maximum pending newspaper_job_outbox rows claimed per dispatcher tick.",
     )
+    NEWSPAPER_OUTBOX_MAX_IN_FLIGHT: int = Field(
+        default=0,
+        description="Maximum published newspaper jobs globally; zero keeps legacy dispatch behavior.",
+    )
     NEWSPAPER_OCR_RETRY_BASE_SECONDS: int = Field(
         default=15,
         description="Base delay in seconds before retrying a transiently failed newspaper page.",
@@ -331,6 +335,7 @@ class Settings(BaseSettings):
             and self.NEWSPAPER_OCR_MAX_ATTEMPTS >= 1
             and self.NEWSPAPER_OUTBOX_POLL_INTERVAL_SECONDS >= 1
             and self.NEWSPAPER_OUTBOX_BATCH_SIZE >= 1
+            and self.NEWSPAPER_OUTBOX_MAX_IN_FLIGHT >= 0
             and self.NEWSPAPER_OCR_RETRY_BASE_SECONDS >= 0
             and self.NEWSPAPER_OUTBOX_STALE_DISPATCH_SECONDS >= 1
             and self.NEWSPAPER_RENDER_DPI >= 72
