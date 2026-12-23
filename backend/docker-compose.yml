@@ -140,6 +140,12 @@ services:
       context: .
       dockerfile: Dockerfile
     container_name: eureka_celery_worker
+    healthcheck:
+      test: ["CMD-SHELL", "celery -A eureka.core.celery_app.celery_app inspect ping -d celery@$(hostname) --timeout=5 | grep -q pong"]
+      interval: 30s
+      timeout: 10s
+      start_period: 30s
+      retries: 3
     restart: unless-stopped
     command: celery -A eureka.core.celery_app.celery_app worker --loglevel=info -c 4 -Q default,quad_ingestion,irf_binding,processor,outbox
     environment:
