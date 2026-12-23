@@ -72,4 +72,4 @@ The server can process the same acquisition outbox with the existing `PaddleOCRG
 
 Before production activation, wire the feature flag and shared private newspaper asset volume into the API container, enable the frontend integration against real authenticated sessions, configure the SFTP credentials and pinned host identity, and schedule the existing SFTP polling task. The current VPS Compose file does not define the Newspaper GPU worker. Integrate the worker into the deployment configuration and validate on the actual GPU host. Run only one worker mode on the dedicated newspaper queue, and check that database migrations, Redis, shared storage, and model-cache persistence are available. Kaggle account credentials and the development coordinator are unnecessary for this dedicated-server configuration.
 
-The dedicated EUREKA deployment overlay and server acceptance procedure are now documented in [Phase 6B – Production GPU deployment](phase6b-production-gpu.md).
+The dedicated EUREKA deployment overlay and server acceptance procedure are now documented in the [Deployment Guide](deployment-guide.md).

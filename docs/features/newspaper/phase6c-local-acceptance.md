@@ -1,5 +1,7 @@
 # Local integration and security acceptance
 
+For server setup and backend-team handover, see the [Deployment Guide](deployment-guide.md).
+
 This checkpoint exercises the completed Newspaper feature independently of the project server. Phase 7 intelligence features are deferred. The local test environment uses disposable Docker PostgreSQL 16 and Redis 7 containers on loopback, a local FastAPI process, real Celery Beat and workers, a private key-pinned SSH2/SFTP simulator and an isolated production build of MCC. The stored pilot database, source newspapers and remote GPU output archives remain separate.
 
 The scanned-page worker is the existing deterministic mock, which is explicitly identified in the database and excluded from the reader text and search endpoints. A separate real PDF text-layer fixture exercises native extraction with actual rendering and search. The completed pilot provides the genuine remotely extracted Marathi OCR evidence. No PaddleOCR or other OCR inference runs on the laptop.
