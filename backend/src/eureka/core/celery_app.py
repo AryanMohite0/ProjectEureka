@@ -52,6 +52,8 @@ celery_app.conf.task_queues = (
     Queue("outbox", outbox_exchange, routing_key="outbox"),
     Queue("newspaper_ocr", newspaper_exchange, routing_key="newspaper_ocr"),
     Queue("newspaper_control", Exchange("newspaper_control", type="direct"), routing_key="newspaper_control"),
+    Queue("newspaper_render", Exchange("newspaper_render", type="direct"), routing_key="newspaper_render"),
+    Queue("newspaper_reconstruct", Exchange("newspaper_reconstruct", type="direct"), routing_key="newspaper_reconstruct"),
 )
 
 celery_app.conf.task_default_queue = "default"
@@ -75,6 +77,8 @@ celery_app.conf.task_routes = {
     "eureka.newspaper.tasks.dispatch_newspaper_outbox_task": {"queue": NEWSPAPER_CONTROL_QUEUE},
     "eureka.newspaper.tasks.recover_newspaper_leases_task": {"queue": NEWSPAPER_CONTROL_QUEUE},
     "eureka.newspaper.tasks.poll_newspaper_sftp_task": {"queue": NEWSPAPER_CONTROL_QUEUE},
+    "eureka.newspaper.tasks.prepare_newspaper_page_task": {"queue": "newspaper_render"},
+    "eureka.newspaper.tasks.reconstruct_newspaper_page_task": {"queue": "newspaper_reconstruct"},
     "eureka.newspaper.tasks.*": {"queue": "newspaper_ocr", "routing_key": "newspaper_ocr"},
 }
 
@@ -117,6 +121,22 @@ celery_app.conf.beat_schedule = {
         "options": {"queue": NEWSPAPER_CONTROL_QUEUE, "expires": 60},
     },
 }
+
+if settings.NEWSPAPER_PIPELINE_ENABLED and settings.NEWSPAPER_RENDER_PREFETCH_PAGES:
+    for slot in range(settings.NEWSPAPER_RENDER_CONCURRENCY):
+        celery_app.conf.beat_schedule[f"prepare-newspaper-page-{slot}"] = {
+            "task": "eureka.newspaper.tasks.prepare_newspaper_page_task",
+            "schedule": float(settings.NEWSPAPER_OUTBOX_POLL_INTERVAL_SECONDS),
+            "options": {"queue": "newspaper_render", "expires": float(settings.NEWSPAPER_OUTBOX_POLL_INTERVAL_SECONDS) * 2},
+        }
+
+if settings.NEWSPAPER_PIPELINE_ENABLED and (settings.NEWSPAPER_RECONSTRUCTION_BACKLOG or settings.NEWSPAPER_RECONSTRUCTION_DRAIN_ONLY):
+    for slot in range(settings.NEWSPAPER_RECONSTRUCTION_CONCURRENCY):
+        celery_app.conf.beat_schedule[f"reconstruct-newspaper-page-{slot}"] = {
+            "task": "eureka.newspaper.tasks.reconstruct_newspaper_page_task",
+            "schedule": float(settings.NEWSPAPER_OUTBOX_POLL_INTERVAL_SECONDS),
+            "options": {"queue": "newspaper_reconstruct", "expires": float(settings.NEWSPAPER_OUTBOX_POLL_INTERVAL_SECONDS) * 2},
+        }
 
 if settings.NEWSPAPER_PIPELINE_ENABLED and settings.NEWSPAPER_SFTP_ENABLED:
     celery_app.conf.beat_schedule["poll-newspaper-sftp"] = {

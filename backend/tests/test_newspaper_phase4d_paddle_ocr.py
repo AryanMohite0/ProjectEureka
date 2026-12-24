@@ -749,3 +749,51 @@ def test_edge_cases_empty_layout_narrow_column_disabled_tiling_and_missing_pil(
     with pytest.raises(NonRetryableOCRError) as exc_pil:
         engine_no_pil.process_page(_make_request())
     assert exc_pil.value.error_code == "PADDLE_IMAGE_DEPENDENCY_MISSING"
+
+
+def test_tile_batches_preserve_order_and_cpu_reconstruction(tmp_path):
+    from dataclasses import asdict
+    from eureka.newspaper.ocr.paddle_gpu import PaddleInferenceResult
+
+    calls = []
+    counter = 0
+
+    def predict(images):
+        nonlocal counter
+        group = images if isinstance(images, list) else [images]
+        calls.append(len(group))
+        results = []
+        for _ in group:
+            counter += 1
+            results.append({"res": {"rec_texts": [f"मराठी {counter}"], "rec_scores": [0.95],
+                                    "rec_boxes": [[8, 8, 30, 18]]}})
+        return results
+
+    config = PaddleOCRGPUConfig(tile_batch_size=2, tile_trigger_max_side_px=80,
+        tile_max_width_px=64, tile_max_height_px=64, tile_overlap_x_px=8, tile_overlap_y_px=8,
+        save_extraction_evidence=False)
+    gpu = PaddleOCRGPUEngine(config=config, payload_loader=lambda _: (b"test", "image/png"),
+        runtime_probe=_ok_runtime_probe, pipeline_factory=lambda _: _make_fake_pipeline(predict),
+        image_decoder=lambda _: _FakeImage(120, 100))
+    request = _make_request()
+    inference = gpu.infer_page(request)
+    assert calls == [2, 2] and len(inference.tile_records) == 4
+    payload = json.loads(json.dumps(asdict(inference), ensure_ascii=False))
+    cpu = PaddleOCRGPUEngine(config=PaddleOCRGPUConfig(**payload["config"]),
+        runtime_probe=lambda _: pytest.fail("CPU reconstruction initialized GPU"))
+    result = cpu.reconstruct_page(request, PaddleInferenceResult(**payload))
+    assert result.diagnostics["tile_count"] == 4
+    assert result.diagnostics["tile_batch_size"] == 2
+    assert all(f"मराठी {idx}" in result.extracted_text for idx in range(1, 5))
+    # Compare with the original one-tile call path on identical injected model output.
+    from dataclasses import replace
+    calls.clear()
+    counter = 0
+    baseline = PaddleOCRGPUEngine(config=replace(config, tile_batch_size=1),
+        payload_loader=lambda _: (b"test", "image/png"), runtime_probe=_ok_runtime_probe,
+        pipeline_factory=lambda _: _make_fake_pipeline(predict), image_decoder=lambda _: _FakeImage(120, 100))
+    original = baseline.process_page(request)
+    assert calls == [1, 1, 1, 1]
+    assert result.extracted_text == original.extracted_text
+    assert result.confidence == original.confidence
+    assert result.diagnostics["stitching_stats"] == original.diagnostics["stitching_stats"]

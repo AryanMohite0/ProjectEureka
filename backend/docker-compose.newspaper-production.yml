@@ -16,6 +16,15 @@ x-newspaper-flags: &newspaper-flags
   NEWSPAPER_STORAGE_ROOT: /var/eureka/newspaper_assets
   NEWSPAPER_CONTROL_QUEUE_ENABLED: "true"
   NEWSPAPER_PDF_RENDER_ENABLED: "true"
+  NEWSPAPER_ADAPTIVE_RESOURCES_ENABLED: ${NEWSPAPER_ADAPTIVE_RESOURCES_ENABLED:-true}
+  NEWSPAPER_ADAPTIVE_MAX_TILE_BATCH: ${NEWSPAPER_ADAPTIVE_MAX_TILE_BATCH:-2}
+  NEWSPAPER_ADAPTIVE_MAX_RECOGNITION_BATCH: ${NEWSPAPER_ADAPTIVE_MAX_RECOGNITION_BATCH:-4}
+  NEWSPAPER_ADAPTIVE_GPU_MAX_TEMP_C: ${NEWSPAPER_ADAPTIVE_GPU_MAX_TEMP_C:-82}
+  NEWSPAPER_ADAPTIVE_RECHECK_SECONDS: ${NEWSPAPER_ADAPTIVE_RECHECK_SECONDS:-30}
+  NEWSPAPER_RENDER_PREFETCH_PAGES: ${NEWSPAPER_RENDER_PREFETCH_PAGES:-0}
+  NEWSPAPER_RENDER_CONCURRENCY: ${NEWSPAPER_RENDER_CONCURRENCY:-1}
+  NEWSPAPER_RECONSTRUCTION_BACKLOG: ${NEWSPAPER_RECONSTRUCTION_BACKLOG:-0}
+  NEWSPAPER_RECONSTRUCTION_CONCURRENCY: ${NEWSPAPER_RECONSTRUCTION_CONCURRENCY:-1}
   NEWSPAPER_REQUIRE_RENDERED_IMAGE: "true"
   NEWSPAPER_PDF_TEXT_EXTRACTION_ENABLED: "true"
   NEWSPAPER_OCR_EXTERNAL_ENABLED: "false"
@@ -54,6 +63,30 @@ services:
     healthcheck:
       disable: true
 
+  newspaper_resource_probe:
+    build:
+      context: .
+      dockerfile: Dockerfile.newspaper-worker
+    entrypoint: ["python", "-m", "eureka.newspaper.hardware_resources"]
+    command: ["--write"]
+    network_mode: none
+    restart: "no"
+    environment:
+      <<: *newspaper-flags
+      NVIDIA_DRIVER_CAPABILITIES: utility,compute
+    volumes:
+      - eureka_newspaper_assets:/var/eureka/newspaper_assets
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    profiles: [newspaper-gpu]
+    healthcheck:
+      disable: true
+
   api:
     ports: !override
       - "127.0.0.1:${API_PORT:-8000}:8000"
@@ -72,13 +105,17 @@ services:
   celery_beat:
     environment:
       <<: [*newspaper-db, *newspaper-flags]
+      NEWSPAPER_WORKER_ROLE: beat
     depends_on:
       newspaper_migrate:
         condition: service_completed_successfully
+      newspaper_resource_probe:
+        condition: service_completed_successfully
     volumes:
       - newspaper_beat_state:/var/lib/eureka-beat
-    command: ["celery", "-A", "eureka.core.celery_app.celery_app", "beat", "--loglevel=info",
-              "--schedule=/var/lib/eureka-beat/celerybeat-schedule"]
+      - eureka_newspaper_assets:/var/eureka/newspaper_assets
+    entrypoint: ["python", "-m", "eureka.newspaper.production_worker"]
+    command: ["beat"]
     healthcheck:
       disable: true
 
@@ -112,10 +149,70 @@ services:
     depends_on:
       newspaper_migrate:
         condition: service_completed_successfully
+      newspaper_resource_probe:
+        condition: service_completed_successfully
       redis:
         condition: service_healthy
     networks: [eureka_net]
     profiles: [newspaper-gpu]
+
+  newspaper_render:
+    build:
+      context: .
+      dockerfile: Dockerfile.newspaper-worker
+    restart: unless-stopped
+    entrypoint: ["python", "-m", "eureka.newspaper.production_worker"]
+    command: ["render"]
+    environment:
+      <<: [*newspaper-db, *newspaper-flags]
+      NEWSPAPER_WORKER_ROLE: render
+      NEWSPAPER_SFTP_ENABLED: "false"
+    volumes:
+      - eureka_newspaper_assets:/var/eureka/newspaper_assets
+    depends_on:
+      newspaper_migrate:
+        condition: service_completed_successfully
+      newspaper_resource_probe:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    networks: [eureka_net]
+    profiles: [newspaper-gpu, newspaper-optimized]
+    healthcheck:
+      test: ["CMD-SHELL", "test -f /tmp/eureka-newspaper-stage-idle || celery -A eureka.core.celery_app.celery_app inspect ping -d celery@$(hostname) --timeout=5 | grep -q pong"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+
+  newspaper_reconstruct:
+    build:
+      context: .
+      dockerfile: Dockerfile.newspaper-worker
+    restart: unless-stopped
+    entrypoint: ["python", "-m", "eureka.newspaper.production_worker"]
+    command: ["reconstruct"]
+    environment:
+      <<: [*newspaper-db, *newspaper-flags]
+      NEWSPAPER_WORKER_ROLE: reconstruct
+      NEWSPAPER_SFTP_ENABLED: "false"
+    volumes:
+      - eureka_newspaper_assets:/var/eureka/newspaper_assets
+    depends_on:
+      newspaper_migrate:
+        condition: service_completed_successfully
+      newspaper_resource_probe:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    networks: [eureka_net]
+    profiles: [newspaper-gpu, newspaper-optimized]
+    healthcheck:
+      test: ["CMD-SHELL", "test -f /tmp/eureka-newspaper-stage-idle || celery -A eureka.core.celery_app.celery_app inspect ping -d celery@$(hostname) --timeout=5 | grep -q pong"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
 
   newspaper_gpu_worker:
     entrypoint: ["python", "-m", "eureka.newspaper.production_worker"]
@@ -126,6 +223,8 @@ services:
       NEWSPAPER_OCR_ENGINE: paddleocr_gpu
       NEWSPAPER_PADDLE_DEVICE: gpu:0
       NEWSPAPER_PADDLE_LANG: mr
+      NEWSPAPER_PADDLE_TILE_BATCH_SIZE: ${NEWSPAPER_PADDLE_TILE_BATCH_SIZE:-1}
+      NEWSPAPER_PADDLE_RECOGNITION_BATCH_SIZE: ${NEWSPAPER_PADDLE_RECOGNITION_BATCH_SIZE:-0}
       NEWSPAPER_PADDLE_MAX_CANDIDATES: "10000"
       NEWSPAPER_PADDLE_TILING_ENABLED: "true"
       NEWSPAPER_RENDER_DPI: "300"
@@ -136,6 +235,8 @@ services:
       - newspaper_download_cache:/home/appuser/.cache
     depends_on:
       newspaper_migrate:
+        condition: service_completed_successfully
+      newspaper_resource_probe:
         condition: service_completed_successfully
 
   # This overlay reserves the OCR queue for the GPU service, even if a

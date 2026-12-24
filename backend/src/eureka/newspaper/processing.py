@@ -14,12 +14,13 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any, Callable, List, Optional, Sequence, Set, Tuple, Union
 
-from sqlalchemy import func, or_, select, text, update
+from sqlalchemy import and_, func, or_, select, text, update
 from sqlalchemy.orm import Session
 
 if TYPE_CHECKING:
     from eureka.newspaper.pdf_text import NativePDFTextExtractor
     from eureka.newspaper.rendering import NewspaperPageRenderer, RenderedPageAsset
+    from eureka.newspaper.ocr.paddle_gpu import PaddleInferenceResult
 
 from eureka.core.config import Settings, get_settings
 from eureka.newspaper.enums import (
@@ -55,6 +56,15 @@ from eureka.newspaper.storage import (
 logger = logging.getLogger("eureka.newspaper.processing")
 
 PublishTaskFn = Callable[[NewspaperJobOutbox, str], str]
+RENDER_WORKER_PREFIX = "newspaper-render:"
+RECONSTRUCTION_WORKER_PREFIX = "newspaper-reconstruct:"
+RECONSTRUCTION_JOB = "PAGE_RECONSTRUCT"
+
+
+def _waiting_page_statuses() -> Tuple[str, ...]:
+    return (NewspaperPageStatus.PENDING.value, NewspaperPageStatus.QUEUED.value,
+            NewspaperPageStatus.RETRY_ELIGIBLE.value)
+
 
 
 class StaleClaimError(StaleRenderClaimError):
@@ -322,17 +332,44 @@ class NewspaperOutboxDispatcher:
                 NewspaperJobOutbox.status == NewspaperOutboxStatus.DISPATCHED.value,
             )
             in_flight = session.scalar(select(func.count()).select_from(NewspaperPage).where(or_(
-                NewspaperPage.status == NewspaperPageStatus.PROCESSING.value,
+                and_(NewspaperPage.status == NewspaperPageStatus.PROCESSING.value,
+                     or_(NewspaperPage.worker_id.is_(None), and_(
+                         ~NewspaperPage.worker_id.startswith(RENDER_WORKER_PREFIX),
+                         ~NewspaperPage.worker_id.startswith(RECONSTRUCTION_WORKER_PREFIX)))),
                 NewspaperPage.id.in_(dispatched_pages),
             ))) or 0
             limit = min(limit, cfg.NEWSPAPER_OUTBOX_MAX_IN_FLIGHT - in_flight)
             if limit <= 0:
                 return DispatchSummary(0, 0, 0, 0, 0, 0)
 
+        if cfg.NEWSPAPER_RECONSTRUCTION_BACKLOG:
+            backlog = session.scalar(select(func.count()).select_from(NewspaperJobOutbox).where(
+                NewspaperJobOutbox.job_type == RECONSTRUCTION_JOB,
+                NewspaperJobOutbox.status == NewspaperOutboxStatus.PENDING.value,
+            )) or 0
+            if backlog >= cfg.NEWSPAPER_RECONSTRUCTION_BACKLOG:
+                return DispatchSummary(0, 0, 0, 0, 0, 0)
+
         stmt = select(NewspaperJobOutbox).where(
             NewspaperJobOutbox.status == NewspaperOutboxStatus.PENDING.value,
+            NewspaperJobOutbox.job_type != RECONSTRUCTION_JOB,
             NewspaperJobOutbox.available_at <= curr_now,
+            ~NewspaperJobOutbox.page_id.in_(select(NewspaperJobOutbox.page_id).where(
+                NewspaperJobOutbox.job_type == RECONSTRUCTION_JOB,
+                NewspaperJobOutbox.status == NewspaperOutboxStatus.PENDING.value,
+            ).correlate(None)),
         )
+        if cfg.NEWSPAPER_RENDER_PREFETCH_PAGES:
+            # Only prepared, unclaimed pages can enter GPU dispatch. Render failures
+            # and expired claims continue through the existing retry/recovery path.
+            stmt = stmt.where(NewspaperJobOutbox.page_id.in_(
+                select(NewspaperPage.id).where(or_(
+                    and_(NewspaperPage.rendered_image_key.is_not(None),
+                         NewspaperPage.rendered_image_sha256.is_not(None),
+                         NewspaperPage.status.in_(_waiting_page_statuses())),
+                    NewspaperPage.status.in_((NewspaperPageStatus.COMPLETED.value, NewspaperPageStatus.FAILED.value)),
+                ))
+            ))
         if edition_id is not None:
             stmt = stmt.where(NewspaperJobOutbox.edition_id == edition_id)
         stmt = (
@@ -477,6 +514,8 @@ def _mark_job_status(
             job.status = status.value
             job.processed_at = when
             job.last_error = last_error
+            if job.job_type == RECONSTRUCTION_JOB:
+                job.payload = {"page_id": str(job.page_id)}
             return
 
     active_jobs = list(
@@ -493,6 +532,8 @@ def _mark_job_status(
         job.status = status.value
         job.processed_at = when
         job.last_error = last_error
+        if job.job_type == RECONSTRUCTION_JOB:
+            job.payload = {"page_id": str(job.page_id)}
 
 
 class NewspaperPageProcessor:
@@ -508,6 +549,7 @@ class NewspaperPageProcessor:
         settings: Optional[Settings] = None,
         lease_seconds: Optional[int] = None,
         now: Optional[datetime] = None,
+        require_active_job: bool = False,
     ) -> Tuple[Optional[PageProcessingRequest], Optional[uuid.UUID], Optional[PageProcessOutcome]]:
         """Atomically claim one page row using PostgreSQL SKIP LOCKED + lease TTL."""
         cfg = require_newspaper_pipeline_enabled(settings)
@@ -588,6 +630,25 @@ class NewspaperPageProcessor:
                 claim_token=page.claim_token,
             )
 
+        if (cfg.NEWSPAPER_RENDER_PREFETCH_PAGES and not worker_id.startswith((
+                RENDER_WORKER_PREFIX, RECONSTRUCTION_WORKER_PREFIX))
+                and (not page.rendered_image_key or not page.rendered_image_sha256)):
+            return None, None, PageProcessOutcome(page_id=page_id, outcome="skipped", reason="awaiting_cpu_render")
+
+        if require_active_job:
+            job = session.get(NewspaperJobOutbox, job_id) if job_id else None
+            if (job is None or job.page_id != page_id or job.status not in (
+                    NewspaperOutboxStatus.PENDING.value, NewspaperOutboxStatus.DISPATCHED.value)
+                    or job.job_type == RECONSTRUCTION_JOB):
+                return None, None, PageProcessOutcome(page_id=page_id, outcome="skipped", reason="inactive_ocr_job")
+        if not worker_id.startswith(RECONSTRUCTION_WORKER_PREFIX):
+            pending_reconstruction = session.scalar(select(NewspaperJobOutbox.id).where(
+                NewspaperJobOutbox.page_id == page_id, NewspaperJobOutbox.job_type == RECONSTRUCTION_JOB,
+                NewspaperJobOutbox.status == NewspaperOutboxStatus.PENDING.value,
+            ).limit(1))
+            if pending_reconstruction is not None:
+                return None, None, PageProcessOutcome(page_id=page_id, outcome="skipped", reason="reconstruction_pending")
+
         if page.status not in (
             NewspaperPageStatus.PENDING.value,
             NewspaperPageStatus.QUEUED.value,
@@ -652,6 +713,154 @@ class NewspaperPageProcessor:
             _expire_identity(session, NewspaperEdition, edition.id)
         session.flush()
         return request, claim_token, None
+
+    def claim_render_prefetch(
+        self, session: Session, *, worker_id: str, settings: Settings,
+        now: Optional[datetime] = None,
+    ) -> Tuple[Optional[PageProcessingRequest], Optional[uuid.UUID], Optional[uuid.UUID]]:
+        """Reserve a scheduled page for CPU preparation without publishing an OCR job."""
+        cfg = require_newspaper_pipeline_enabled(settings)
+        curr_now = _utc_now(now)
+        if not cfg.NEWSPAPER_RENDER_PREFETCH_PAGES:
+            return None, None, None
+        if not worker_id.startswith(RENDER_WORKER_PREFIX):
+            raise ValueError("Render claim requires the dedicated worker identity")
+        if session.get_bind().dialect.name == "postgresql":
+            # Serialize only the short selection and capacity transaction, not rendering.
+            session.execute(text("SELECT pg_advisory_xact_lock(623419, 2)"))
+        eligible_jobs = select(NewspaperJobOutbox.page_id).where(
+            NewspaperJobOutbox.job_type != RECONSTRUCTION_JOB,
+            NewspaperJobOutbox.status == NewspaperOutboxStatus.PENDING.value,
+            NewspaperJobOutbox.available_at <= curr_now,
+        )
+        rendering = and_(NewspaperPage.status == NewspaperPageStatus.PROCESSING.value,
+                         NewspaperPage.worker_id.startswith(RENDER_WORKER_PREFIX))
+        prepared = and_(NewspaperPage.status.in_(_waiting_page_statuses()),
+                        NewspaperPage.id.in_(eligible_jobs),
+                        NewspaperPage.rendered_image_key.is_not(None),
+                        NewspaperPage.rendered_image_sha256.is_not(None))
+        buffer_count = session.scalar(select(func.count()).select_from(NewspaperPage).where(
+            or_(rendering, prepared))) or 0
+        if buffer_count >= cfg.NEWSPAPER_RENDER_PREFETCH_PAGES:
+            return None, None, None
+        candidate = session.execute(select(NewspaperPage.id, NewspaperJobOutbox.id).join(
+            NewspaperJobOutbox, NewspaperJobOutbox.page_id == NewspaperPage.id,
+        ).where(
+            NewspaperJobOutbox.status == NewspaperOutboxStatus.PENDING.value,
+            NewspaperJobOutbox.job_type != RECONSTRUCTION_JOB,
+            NewspaperJobOutbox.available_at <= curr_now,
+            NewspaperPage.status.in_(_waiting_page_statuses()),
+            or_(NewspaperPage.rendered_image_key.is_(None), NewspaperPage.rendered_image_sha256.is_(None)),
+        ).order_by(NewspaperJobOutbox.available_at, NewspaperJobOutbox.created_at,
+                   NewspaperPage.page_number).limit(1).with_for_update(of=NewspaperPage, skip_locked=True)).first()
+        if candidate is None:
+            return None, None, None
+        page_id, job_id = candidate
+        request, token, _ = self.claim_page(session, page_id=page_id, worker_id=worker_id,
+                                           job_id=job_id, settings=cfg, now=curr_now)
+        return request, token, job_id if request is not None else None
+
+    def finish_render_prefetch(
+        self, session: Session, *, page_id: uuid.UUID, claim_token: uuid.UUID,
+        now: Optional[datetime] = None,
+    ) -> bool:
+        """Return a verified prepared page to its existing pending OCR job."""
+        curr_now = _utc_now(now)
+        result = session.execute(update(NewspaperPage).where(
+            NewspaperPage.id == page_id,
+            NewspaperPage.claim_token == claim_token,
+            NewspaperPage.status == NewspaperPageStatus.PROCESSING.value,
+            NewspaperPage.worker_id.startswith(RENDER_WORKER_PREFIX),
+            NewspaperPage.lease_expires_at >= curr_now,
+            NewspaperPage.rendered_image_key.is_not(None),
+            NewspaperPage.rendered_image_sha256.is_not(None),
+        ).values(status=NewspaperPageStatus.PENDING.value,
+                 attempt_count=NewspaperPage.attempt_count - 1,
+                 claim_token=None, claimed_at=None, worker_id=None, lease_expires_at=None,
+                 last_error=None).execution_options(synchronize_session=False))
+        _expire_identity(session, NewspaperPage, page_id)
+        session.flush()
+        return (result.rowcount or 0) == 1
+
+    def handoff_reconstruction(
+        self, session: Session, *, page_id: uuid.UUID, edition_id: uuid.UUID, job_id: Optional[uuid.UUID],
+        claim_token: uuid.UUID, inference_payload: Dict[str, Any], now: Optional[datetime] = None,
+    ) -> bool:
+        """Atomically release the GPU lease and enqueue private CPU reconstruction data."""
+        curr_now = _utc_now(now)
+        result = session.execute(update(NewspaperPage).where(
+            NewspaperPage.id == page_id, NewspaperPage.edition_id == edition_id,
+            NewspaperPage.claim_token == claim_token,
+            NewspaperPage.status == NewspaperPageStatus.PROCESSING.value,
+            NewspaperPage.lease_expires_at >= curr_now,
+            NewspaperPage.rendered_image_key.is_not(None), NewspaperPage.rendered_image_sha256.is_not(None),
+        ).values(status=NewspaperPageStatus.PENDING.value, attempt_count=NewspaperPage.attempt_count - 1,
+                 claim_token=None, claimed_at=None, worker_id=None, lease_expires_at=None,
+                 last_error=None).execution_options(synchronize_session=False))
+        if (result.rowcount or 0) != 1:
+            return False
+        _mark_job_status(session, page_id=page_id, job_id=job_id, status=NewspaperOutboxStatus.PROCESSED,
+                         when=curr_now, last_error=None)
+        image_sha256 = session.scalar(select(NewspaperPage.rendered_image_sha256).where(NewspaperPage.id == page_id))
+        enqueue_outbox_job(session, edition_id=edition_id, page_id=page_id, job_type=RECONSTRUCTION_JOB,
+                           payload={"page_id": str(page_id), "rendered_image_sha256": image_sha256,
+                                    "inference": inference_payload}, available_at=curr_now)
+        _expire_identity(session, NewspaperPage, page_id)
+        session.flush()
+        return True
+
+    def claim_reconstruction(self, session: Session, *, worker_id: str, settings: Settings,
+                             now: Optional[datetime] = None) -> Tuple[
+                                 Optional[PageProcessingRequest], Optional[uuid.UUID],
+                                 Optional[uuid.UUID], Optional[Dict[str, Any]]]:
+        """Claim a durable CPU-stage job without routing it through the GPU broker queue."""
+        curr_now = _utc_now(now)
+        if not worker_id.startswith(RECONSTRUCTION_WORKER_PREFIX):
+            raise ValueError("Reconstruction claim requires the dedicated worker identity")
+        candidate = session.execute(select(NewspaperPage.id, NewspaperJobOutbox).join(
+            NewspaperJobOutbox, NewspaperJobOutbox.page_id == NewspaperPage.id,
+        ).where(NewspaperJobOutbox.job_type == RECONSTRUCTION_JOB,
+                NewspaperJobOutbox.status == NewspaperOutboxStatus.PENDING.value,
+                NewspaperJobOutbox.available_at <= curr_now,
+                NewspaperPage.status.in_(_waiting_page_statuses()),
+        ).order_by(NewspaperJobOutbox.available_at, NewspaperJobOutbox.created_at).limit(1)
+          .with_for_update(of=NewspaperPage, skip_locked=True)).first()
+        if candidate is None:
+            return None, None, None, None
+        page_id, job = candidate
+        request, token, _ = self.claim_page(session, page_id=page_id, worker_id=worker_id,
+                                           job_id=job.id, settings=settings, now=curr_now)
+        if request is None:
+            return None, None, None, None
+        return request, token, job.id, dict(job.payload)
+
+    def pause_for_resources(
+        self, session: Session, *, page_id: uuid.UUID, edition_id: uuid.UUID, job_id: Optional[uuid.UUID],
+        claim_token: uuid.UUID, reason: str, delay_seconds: int, now: Optional[datetime] = None,
+    ) -> bool:
+        """Release a pressure-stopped claim and re-arm work without spending an OCR attempt."""
+        curr_now = _utc_now(now)
+        result = session.execute(update(NewspaperPage).where(
+            NewspaperPage.id == page_id, NewspaperPage.edition_id == edition_id,
+            NewspaperPage.claim_token == claim_token,
+            NewspaperPage.status == NewspaperPageStatus.PROCESSING.value,
+            NewspaperPage.lease_expires_at >= curr_now,
+            NewspaperPage.attempt_count > 0,
+        ).values(status=NewspaperPageStatus.RETRY_ELIGIBLE.value,
+                 attempt_count=NewspaperPage.attempt_count - 1,
+                 claim_token=None, claimed_at=None, worker_id=None, lease_expires_at=None,
+                 last_error=f"RESOURCE_WAIT: {reason}").execution_options(synchronize_session=False))
+        if (result.rowcount or 0) != 1:
+            return False
+        _mark_job_status(session, page_id=page_id, job_id=job_id, status=NewspaperOutboxStatus.PROCESSED,
+                         when=curr_now, last_error=f"RESOURCE_WAIT: {reason}")
+        enqueue_outbox_job(session, edition_id=edition_id, page_id=page_id, job_type="PAGE_OCR_RESOURCE_WAIT",
+                           payload={"page_id": str(page_id), "resource_reason": reason},
+                           available_at=curr_now + timedelta(seconds=delay_seconds))
+        _expire_identity(session, NewspaperPage, page_id)
+        refresh_edition_status(session, edition_id)
+        session.flush()
+        return True
 
     def renew_lease(
         self,
@@ -974,7 +1183,9 @@ class NewspaperPageProcessor:
         on_rendered_asset: Optional[Callable[["RenderedPageAsset"], bool]] = None,
         lease_renewer: Optional[Callable[[], bool]] = None,
         settings: Optional[Settings] = None,
-    ) -> OCRPageResult:
+        defer_paddle_reconstruction: bool = False,
+        resource_progress_check: Optional[Callable[[bool], None]] = None,
+    ) -> Union[OCRPageResult, "PaddleInferenceResult"]:
         """Render/reuse page image, check native PDF text conservatively, or invoke BaseOCREngine."""
         render_enabled = True if settings is None else bool(settings.NEWSPAPER_PDF_RENDER_ENABLED)
         active_request = request
@@ -1041,13 +1252,23 @@ class NewspaperPageProcessor:
         if lease_renewer is not None and not renewed_post_render:
             _renew_lease_or_abort(lease_renewer, stage="pre_ocr", page_id=active_request.page_id)
 
+        if resource_progress_check is not None:
+            resource_progress_check(False)
         progress_hook: Optional[Callable[..., None]] = None
-        if lease_renewer is not None:
+        if lease_renewer is not None or resource_progress_check is not None:
             def _progress_hook(_stage: str = "ocr_progress") -> None:
-                _renew_lease_or_abort(lease_renewer, stage=_stage, page_id=active_request.page_id)
+                if lease_renewer is not None:
+                    _renew_lease_or_abort(lease_renewer, stage=_stage, page_id=active_request.page_id)
+                if resource_progress_check is not None:
+                    resource_progress_check(True)
 
             progress_hook = _progress_hook
 
+        if defer_paddle_reconstruction:
+            from eureka.newspaper.ocr.paddle_gpu import PaddleOCRGPUEngine
+            if (isinstance(engine, PaddleOCRGPUEngine) and active_request.rendered_image_key
+                    and active_request.rendered_image_sha256):
+                return engine.infer_page(active_request, progress_callback=progress_hook)
         result = _invoke_engine_with_progress(engine, active_request, progress_callback=progress_hook)
         if settings is not None and settings.NEWSPAPER_REQUIRE_RENDERED_IMAGE and not result.extracted_text.strip():
             raise NonRetryableOCRError(

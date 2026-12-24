@@ -113,6 +113,8 @@ class PaddleOCRGPUConfig:
     tile_overlap_x_px: int = 400
     tile_overlap_y_px: int = 400
     max_tiles_per_page: int = 16
+    tile_batch_size: int = 1
+    recognition_batch_size: int = 0
     save_extraction_evidence: bool = True
     evidence_dir: Optional[Path] = None
     compatible_paddle_prefix: str = "3."
@@ -137,9 +139,28 @@ class PaddleOCRGPUConfig:
             tile_overlap_x_px=overlap,
             tile_overlap_y_px=overlap,
             max_tiles_per_page=int(cfg.NEWSPAPER_PADDLE_MAX_TILES_PER_PAGE),
+            tile_batch_size=int(cfg.NEWSPAPER_PADDLE_TILE_BATCH_SIZE),
+            recognition_batch_size=int(cfg.NEWSPAPER_PADDLE_RECOGNITION_BATCH_SIZE),
             save_extraction_evidence=bool(cfg.NEWSPAPER_OCR_SAVE_EVIDENCE),
             evidence_dir=None,
         )
+
+
+@dataclass(frozen=True)
+class PaddleInferenceResult:
+    """JSON-compatible GPU output required by the CPU reconstruction stage."""
+
+    runtime: Dict[str, Any]
+    config: Dict[str, Any]
+    engine_version: str
+    resolved_det_model: Optional[str]
+    resolved_rec_model: Optional[str]
+    effective_max_candidates: Optional[int]
+    page_width: int
+    page_height: int
+    mime_type: str
+    inference_ms: float
+    tile_records: List[Dict[str, Any]]
 
 
 def _infer_image_mime_type(asset_key: str) -> str:
@@ -355,6 +376,11 @@ def _default_pipeline_factory(config: PaddleOCRGPUConfig) -> Any:
     ):
         init_kwargs["ocr_version"] = config.ocr_version
 
+    if config.recognition_batch_size:
+        if "text_recognition_batch_size" not in sig_params:
+            raise NonRetryableOCRError("Installed PaddleOCR does not support recognition batching.",
+                                       error_code="PADDLE_BATCH_UNSUPPORTED")
+        init_kwargs["text_recognition_batch_size"] = config.recognition_batch_size
     return PaddleOCR(**init_kwargs)
 
 
@@ -401,12 +427,17 @@ class PaddleOCRGPUEngine(BaseOCREngine):
         self._pipeline_factory = pipeline_factory
         self._image_decoder = image_decoder
         self._settings = settings
+        self._adaptive_tile_ceiling = self.config.tile_batch_size
 
         self._runtime_info: Optional[PaddleRuntimeInfo] = None
         self._pipeline: Any = None
         self._effective_max_candidates: Optional[int] = None
         self._resolved_det_model: Optional[str] = None
         self._resolved_rec_model: Optional[str] = None
+
+    @property
+    def is_initialized(self) -> bool:
+        return self._pipeline is not None and self._runtime_info is not None
 
     def verify_gpu_runtime(self) -> PaddleRuntimeInfo:
         """Verify strict GPU/CUDA availability and package version compatibility (no CPU fallback)."""
@@ -790,8 +821,20 @@ class PaddleOCRGPUEngine(BaseOCREngine):
         *,
         progress_callback: Optional[Callable[[str], None]] = None,
     ) -> OCRPageResult:
-        """Verify GPU runtime & max_candidates, run full/tiled PaddleOCR inference, and reconstruct layout."""
+        inference = self.infer_page(request, progress_callback=progress_callback)
+        return self.reconstruct_page(request, inference)
+
+    def infer_page(
+        self,
+        request: PageProcessingRequest,
+        *,
+        progress_callback: Optional[Callable[[str], None]] = None,
+    ) -> PaddleInferenceResult:
+        """Run bounded GPU predictions, preserving tile order and private structured output."""
         runtime_info, pipeline = self.ensure_initialized()
+        if (progress_callback is not None and self._settings is not None
+                and self._settings.NEWSPAPER_ADAPTIVE_RESOURCES_ENABLED):
+            progress_callback("model_ready")
         raw_bytes, mime_type = self._load_rendered_image_bytes(request)
         rgb_image = self._decode_rgb_image(raw_bytes)
 
@@ -824,45 +867,91 @@ class PaddleOCRGPUEngine(BaseOCREngine):
 
         t0 = time.perf_counter()
         tile_records: List[Dict[str, Any]] = []
-        tile_stitch_inputs: List[Dict[str, Any]] = []
 
-        for idx, tile in enumerate(tiles):
-            tile_id = f"t{idx:02d}"
-            tile_bgr = self._crop_tile_to_bgr_array(rgb_image, tile, page_w, page_h)
+        batch_size = self.config.tile_batch_size
+        if self._settings is not None and self._settings.NEWSPAPER_ADAPTIVE_RESOURCES_ENABLED:
+            from eureka.newspaper.hardware_resources import probe_hardware, runtime_tile_batch
+            snapshot = probe_hardware(include_gpu=True, device=self.config.device)
+            batch_size = runtime_tile_batch(snapshot, self._adaptive_tile_ceiling)
+        if not 1 <= batch_size <= 8:
+            raise ValueError("Tile batch size must be between 1 and 8")
+        for start in range(0, len(tiles), batch_size):
+            tile_group = tiles[start:start + batch_size]
+            images = [self._crop_tile_to_bgr_array(rgb_image, tile, page_w, page_h) for tile in tile_group]
             t_tile_0 = time.perf_counter()
             try:
-                raw_out = pipeline.predict(tile_bgr)
-                raw_out_list = list(raw_out) if raw_out is not None else []
+                raw_out = pipeline.predict(images if len(images) > 1 else images[0])
+                outputs = list(raw_out) if raw_out is not None else []
             except OCRProcessingError:
                 raise
             except Exception as exc:
+                if (self._settings is not None and self._settings.NEWSPAPER_ADAPTIVE_RESOURCES_ENABLED
+                        and batch_size > 1 and (isinstance(exc, MemoryError) or any(
+                            marker in str(exc).lower() for marker in ("out of memory", "resource exhausted", "memory alloc")))):
+                    self._adaptive_tile_ceiling = max(1, batch_size // 2)
+                    logger.warning("Adaptive GPU tile ceiling reduced to %s after memory pressure", self._adaptive_tile_ceiling)
                 raise map_paddle_runtime_error(exc) from exc
-            tile_ms = round((time.perf_counter() - t_tile_0) * 1000.0, 2)
+            batch_ms = round((time.perf_counter() - t_tile_0) * 1000.0, 2)
+            if len(images) > 1 and len(outputs) != len(images):
+                raise NonRetryableOCRError(
+                    "PaddleOCR batch output count does not match the submitted tiles.",
+                    error_code="PADDLE_BATCH_OUTPUT_MISMATCH",
+                )
+            for offset, tile in enumerate(tile_group):
+                idx = start + offset
+                tile_id = f"t{idx:02d}"
+                raw_out_list = [outputs[offset]] if len(images) > 1 else outputs
+                tile_ms = round(batch_ms / len(images), 2)
+                serialized_payload = _to_jsonable(raw_out_list)
+                tx1, ty1, tx2, ty2 = tile
+                tile_records.append(
+                    {
+                        "tile_id": tile_id,
+                        "crop_box_xyxy": [tx1, ty1, tx2, ty2],
+                        "width_px": tx2 - tx1,
+                        "height_px": ty2 - ty1,
+                        "runtime_ms": tile_ms,
+                        "batch_runtime_ms": batch_ms,
+                        "batch_input_count": len(images),
+                        "raw_structured_output": serialized_payload,
+                    }
+                )
+                if progress_callback is not None:
+                    progress_callback(f"tile:{idx + 1}/{len(tiles)}")
+            del images, outputs, raw_out, raw_out_list
 
-            local_regions = extract_regions_from_paddle_payload(raw_out_list)
-            serialized_payload = _to_jsonable(raw_out_list)
-            tx1, ty1, tx2, ty2 = tile
-            tile_records.append(
-                {
-                    "tile_id": tile_id,
-                    "crop_box_xyxy": [tx1, ty1, tx2, ty2],
-                    "width_px": tx2 - tx1,
-                    "height_px": ty2 - ty1,
-                    "runtime_ms": tile_ms,
-                    "local_region_count": len(local_regions),
-                    "raw_structured_output": serialized_payload,
-                }
-            )
-            tile_stitch_inputs.append(
-                {
-                    "tile_id": tile_id,
-                    "crop_box_xyxy": [tx1, ty1, tx2, ty2],
-                    "regions": local_regions,
-                }
-            )
-            if progress_callback is not None:
-                progress_callback(f"tile:{idx + 1}/{len(tiles)}")
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        logger.info("PaddleOCR GPU inference: edition=%s page=%s tiles=%s batch=%s ms=%.2f",
+                    request.edition_id, request.page_number, len(tiles), batch_size, elapsed_ms)
+        return PaddleInferenceResult(
+            runtime=asdict(runtime_info), config={**_to_jsonable(asdict(self.config)), "tile_batch_size": batch_size},
+            engine_version=self.engine_version, resolved_det_model=self._resolved_det_model,
+            resolved_rec_model=self._resolved_rec_model, effective_max_candidates=self._effective_max_candidates,
+            page_width=page_w, page_height=page_h, mime_type=mime_type,
+            inference_ms=elapsed_ms, tile_records=tile_records,
+        )
 
+    def reconstruct_page(self, request: PageProcessingRequest, inference: PaddleInferenceResult) -> OCRPageResult:
+        """Reconstruct text from GPU-produced regions without initializing Paddle or CUDA."""
+        reconstruction_start = time.perf_counter()
+        runtime_info = PaddleRuntimeInfo(**inference.runtime)
+        if not runtime_info.compiled_with_cuda or _parse_gpu_device_spec(runtime_info.active_device) is None:
+            raise NonRetryableOCRError("GPU provenance is missing from the inference result.", error_code="PADDLE_GPU_REQUIRED")
+        page_w, page_h = inference.page_width, inference.page_height
+        mime_type = inference.mime_type
+        self.engine_version = inference.engine_version
+        self._effective_max_candidates = inference.effective_max_candidates
+        self._resolved_det_model = inference.resolved_det_model
+        self._resolved_rec_model = inference.resolved_rec_model
+        tile_records = []
+        tile_stitch_inputs = []
+        for record in inference.tile_records:
+            local_regions = extract_regions_from_paddle_payload(record["raw_structured_output"])
+            tile_records.append({**record, "local_region_count": len(local_regions)})
+            tile_stitch_inputs.append({"tile_id": record["tile_id"], "crop_box_xyxy": record["crop_box_xyxy"],
+                                       "regions": local_regions})
+        tiles = [record["crop_box_xyxy"] for record in tile_records]
+        batch_size = int(inference.config["tile_batch_size"])
         dedup_regions, stitch_summary = stitch_tiled_regions(
             tile_stitch_inputs,
             page_width_px=float(page_w),
@@ -870,7 +959,7 @@ class PaddleOCRGPUEngine(BaseOCREngine):
         )
         reconstruction = reconstruct_column_aware_text(dedup_regions, page_width_px=float(page_w))
         mean_confidence = self._compute_mean_confidence(dedup_regions)
-        total_inference_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        total_inference_ms = inference.inference_ms
 
         evidence_relpath, evidence_sha256 = self._write_private_evidence(
             request=request,
@@ -919,9 +1008,12 @@ class PaddleOCRGPUEngine(BaseOCREngine):
             "page_width_px": page_w,
             "page_height_px": page_h,
             "inference_ms": total_inference_ms,
+            "reconstruction_ms": round((time.perf_counter() - reconstruction_start) * 1000.0, 2),
             "tiling_enabled": self.config.tiling_enabled,
             "tiling_triggered": tiling_triggered,
             "tile_count": len(tiles),
+            "tile_batch_size": batch_size,
+            "configured_recognition_batch_size": self.config.recognition_batch_size or None,
             "tile_dims": [
                 {
                     "tile_id": rec["tile_id"],

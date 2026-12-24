@@ -147,6 +147,39 @@ class Settings(BaseSettings):
         default=0,
         description="Maximum published newspaper jobs globally; zero keeps legacy dispatch behavior.",
     )
+    NEWSPAPER_ADAPTIVE_RESOURCES_ENABLED: bool = Field(
+        default=False,
+        description="Use hardware-aware startup settings and live resource admission guards.",
+    )
+    NEWSPAPER_ADAPTIVE_MAX_TILE_BATCH: int = Field(default=2, ge=1, le=8)
+    NEWSPAPER_ADAPTIVE_MAX_RECOGNITION_BATCH: int = Field(default=4, ge=0, le=32)
+    NEWSPAPER_ADAPTIVE_GPU_MAX_TEMP_C: int = Field(default=82, ge=65, le=90)
+    NEWSPAPER_ADAPTIVE_RECHECK_SECONDS: int = Field(default=30, ge=5, le=300)
+    NEWSPAPER_RECONSTRUCTION_DRAIN_ONLY: bool = Field(default=False)
+    NEWSPAPER_RENDER_PREFETCH_PAGES: int = Field(
+        default=0,
+        description="Bounded number of prepared or preparing pages ahead of GPU inference; zero disables prefetch.",
+    )
+    NEWSPAPER_RENDER_CONCURRENCY: int = Field(
+        default=1,
+        description="Independent CPU rendering processes; benchmark before increasing.",
+    )
+    NEWSPAPER_RECONSTRUCTION_BACKLOG: int = Field(
+        default=0,
+        description="Maximum pending CPU reconstruction results; zero keeps inline reconstruction.",
+    )
+    NEWSPAPER_RECONSTRUCTION_CONCURRENCY: int = Field(
+        default=1,
+        description="Independent CPU reconstruction processes.",
+    )
+    NEWSPAPER_PADDLE_RECOGNITION_BATCH_SIZE: int = Field(
+        default=0,
+        description="Paddle text-recognition batch size; zero retains the installed pipeline default.",
+    )
+    NEWSPAPER_PADDLE_TILE_BATCH_SIZE: int = Field(
+        default=1,
+        description="Maximum tiles passed to one PaddleOCR prediction call; increase only after GPU memory testing.",
+    )
     NEWSPAPER_OCR_RETRY_BASE_SECONDS: int = Field(
         default=15,
         description="Base delay in seconds before retrying a transiently failed newspaper page.",
@@ -336,6 +369,13 @@ class Settings(BaseSettings):
             and self.NEWSPAPER_OUTBOX_POLL_INTERVAL_SECONDS >= 1
             and self.NEWSPAPER_OUTBOX_BATCH_SIZE >= 1
             and self.NEWSPAPER_OUTBOX_MAX_IN_FLIGHT >= 0
+            and 0 <= self.NEWSPAPER_RENDER_PREFETCH_PAGES <= 16
+            and 1 <= self.NEWSPAPER_RENDER_CONCURRENCY <= 4
+            and 0 <= self.NEWSPAPER_RECONSTRUCTION_BACKLOG <= 16
+            and 1 <= self.NEWSPAPER_RECONSTRUCTION_CONCURRENCY <= 4
+            and 0 <= self.NEWSPAPER_PADDLE_RECOGNITION_BATCH_SIZE <= 32
+            and 1 <= self.NEWSPAPER_PADDLE_TILE_BATCH_SIZE <= 8
+            and (not self.NEWSPAPER_RENDER_PREFETCH_PAGES or self.NEWSPAPER_PDF_RENDER_ENABLED)
             and self.NEWSPAPER_OCR_RETRY_BASE_SECONDS >= 0
             and self.NEWSPAPER_OUTBOX_STALE_DISPATCH_SECONDS >= 1
             and self.NEWSPAPER_RENDER_DPI >= 72
