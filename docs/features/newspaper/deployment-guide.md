@@ -74,6 +74,51 @@ For SFTP configure the authorized publisher host, port, username and remote dire
 
 The credentials directory must exist even when scheduled SFTP is disabled because the overlay mounts it explicitly. Configure the publisher's final delivery naming or its manifest sidecar contract. For example, `lokmat__mumbai-city__2026-12-13.pdf` and `loksatta__pune__2026-12-13.zip` represent separate issues. The officer upload form provides publication, edition region and date explicitly. The same acquisition pipeline validates both sources, records edition identity and hashes, and creates a job per physical page. The direct-upload form supports five canonical publications and accepts multiple regional edition files, with publication, region and issue date confirmed for each file. The officer may choose a common earliest processing time; files are registered separately and PostgreSQL retains the scheduled and waiting jobs. SFTP polling is independently configurable and feeds the same capacity-limited queue. A selected start time is an eligibility time, with actual completion dependent on the backlog and GPU throughput.
 
+### Hardware-aware OCR performance configuration
+
+The GPU deployment uses adaptive resource selection by default. The `newspaper_resource_probe` service reads the effective CPU affinity and cgroup CPU quota, available and total memory in the container environment, and the assigned NVIDIA GPU's VRAM and temperature without loading an OCR model. It atomically writes a private resource plan to the shared newspaper asset volume. Beat and the control, render, reconstruction and GPU workers read this common initial plan before starting. The GPU worker also checks its actual assigned device. On Windows Docker Desktop the probe measures the Linux/WSL2 resource allowance, which can be smaller than the laptop's physical RAM. The same procedure works on the Linux project server.
+
+The plan automatically selects bounded CPU worker counts, rendering and reconstruction buffers and GPU batch settings. With less than 10 GiB of effective RAM, or less than 7 GiB of available RAM at startup, the plan retains inline rendering/reconstruction and a single GPU worker to reserve memory. Larger systems may select CPU parallelism and larger eligible batches. GPU recognition batch size is fixed when the model is initialized, while tile grouping can shrink between pages based on VRAM, system RAM and temperature, and its in-memory ceiling is reduced after a GPU allocation error. Worker process counts are selected at startup to avoid restarting or duplicating models during active processing. The existing GPU queue remains limited to one inference page across all acquisition sources.
+
+```dotenv
+NEWSPAPER_ADAPTIVE_RESOURCES_ENABLED=true
+NEWSPAPER_ADAPTIVE_MAX_TILE_BATCH=2
+NEWSPAPER_ADAPTIVE_MAX_RECOGNITION_BATCH=4
+NEWSPAPER_ADAPTIVE_GPU_MAX_TEMP_C=82
+NEWSPAPER_ADAPTIVE_RECHECK_SECONDS=30
+```
+
+These are safety ceilings and starting policy values, not measured optimal settings. The adaptive policy uses admission checks during dispatch and before CPU stages, GPU initialization and between tile groups. Low RAM, high CPU load, missing GPU telemetry or thermal pressure pause new work. A pressure-stopped page is durably requeued without consuming an OCR attempt, retaining its verified image. A page may need to repeat interrupted inference. A GPU kernel or model initialization already running cannot be interrupted instantaneously by the application guard. Inspect `resource_wait` logs for the reason. If the machine lacks sufficient headroom, allow it to cool or increase its available resources. Do not treat repeated resource waits as corrupted newspaper data.
+
+For a larger validated GPU, raise batch ceilings only after a representative benchmark and Marathi quality comparison. PaddleOCR 3.4.1 accepts image lists and supports text-recognition batching ([OCR pipeline documentation](https://www.paddleocr.ai/v3.4.1/en/version3.x/pipeline_usage/OCR.html)). The adaptive policy preserves existing rendering DPI, tile dimensions and overlap, model identities, and text acceptance thresholds. CPU reconstruction receives bounded private outbox data (8 MiB serialized threshold), and terminal reconstruction jobs clear the transient data. Oversized output uses inline reconstruction. No migration is required.
+
+For a manual benchmark or a deployment that needs fixed settings, set `NEWSPAPER_ADAPTIVE_RESOURCES_ENABLED=false` and configure these values in the private environment. The GPU profile starts the two optional CPU services, which idle without creating Celery worker pools when disabled.
+
+```dotenv
+NEWSPAPER_RENDER_PREFETCH_PAGES=1
+NEWSPAPER_RENDER_CONCURRENCY=1
+NEWSPAPER_RECONSTRUCTION_BACKLOG=2
+NEWSPAPER_RECONSTRUCTION_CONCURRENCY=1
+NEWSPAPER_PADDLE_TILE_BATCH_SIZE=1
+NEWSPAPER_PADDLE_RECOGNITION_BATCH_SIZE=0
+```
+
+Before changing hardware or settings, allow active stages to finish and recreate the resource probe, Beat and newspaper workers so the new plan is applied consistently. Retain the database and shared asset volume. The Beat and reconstruction worker can drain already committed reconstruction jobs even when the new plan selects inline processing. For a fixed manual deployment, first verify no `PENDING` jobs of type `PAGE_RECONSTRUCT` remain.
+
+#### Local benchmark checkpoint
+
+The December 23 laptop baseline used the 26-page Maharashtra Times edition, with 25 warm task executions totaling 965.53 seconds (38.62 seconds/page, 1.55 pages/minute). OCR plus reconstruction accounted for 749.55 seconds. The remaining 215.98 seconds included rendering, native-text checks, previews and task overhead. A scheduling simulation assuming 70% of that overhead could overlap predicted 822.35 seconds and 1.82 pages/minute, without modelling broker polling, contention or extra serialization. It is an illustrative estimate, not measured optimized throughput.
+
+The approved isolated single-page benchmark used the cached models and the same PDF at 300 DPI. Rendering completed in 4.33 seconds at 4,125 × 6,438 pixels, the native-text check took 0.10 seconds and rejected the embedded text, and model initialization took 28.04 seconds. The run stopped deliberately at 1.14 GiB available WSL memory during inference (GPU temperature 80°C, before the 82°C cutoff). It did not report an OOM kill. The original worker was restored and no stored data changed. No completed optimized GPU throughput or accuracy result was obtained. The laptop probe reported 12 CPU threads, about 7.6 GiB effective WSL RAM and 4 GiB GPU VRAM, supporting the conservative inline profile and the new cold-model memory admission check.
+
+Repeat the baseline and optimized runs on actual target hardware using the same pages, recording warm throughput, per-stage timings, CPU/RAM, GPU/VRAM and temperature, failures, completed image/text counts and extracted-text equality. The read-only `scripts/newspaper_single_page_benchmark.py` can measure separate stages for one known PDF page using verified source checksum and cached models. It does not register an edition or persist its text. Use a separately monitored, resource-limited process for real hardware testing.
+
+#### Adaptive laptop validation
+
+On December 24, the local Compose stack selected inline processing and one tile per call. An officer upload and a simulated SFTP delivery each produced a verified page image and 334 characters of native text. The reader returned an exact search match for the feed. Scheduled SFTP polling remained disabled.
+
+A separate one-page Marathi scan rendered successfully and entered `RESOURCE_WAIT` with zero OCR attempts because available RAM was below the cold-model reserve. Temporarily stopping the idle general Celery worker and Neo4j increased available memory to approximately 5.7 GiB. The scheduled retry completed on its first OCR attempt with one tile in 28.34 seconds of inference. The reader showed the page and an exact match for मराठी बातमी. The GPU worker was restarted to release model memory before restoring the other services. All 26 original pages and three synthetic test pages remained complete. This small scan validates recovery and search. A full-size throughput comparison still requires a separate benchmark.
+
 ## 4. Build and start the backend services
 
 Run the following commands **on the GPU project server** after reviewing the existing services, backing up persistent data, and supplying the actual server environment. Replace the environment-file path and use the existing Compose project name if one has been assigned (for example by setting `COMPOSE_PROJECT_NAME` before invoking the function).
@@ -86,11 +131,11 @@ compose() {
     --profile core --profile app --profile worker --profile newspaper-gpu "$@"
 }
 compose config --quiet
-compose build api newspaper_control newspaper_gpu_worker newspaper_migrate celery_worker celery_beat
+compose build api newspaper_resource_probe newspaper_control newspaper_render newspaper_reconstruct newspaper_gpu_worker newspaper_migrate celery_worker celery_beat
 compose run --rm --no-deps newspaper_gpu_worker gpu-check
 compose up -d
 compose ps -a
-compose logs --tail 100 newspaper_control newspaper_gpu_worker celery_beat newspaper_migrate
+compose logs --tail 100 newspaper_resource_probe newspaper_control newspaper_gpu_worker celery_beat newspaper_migrate
 ```
 
 The one-shot migration service must exit successfully before the API and newspaper services start. Keep a single Beat instance. The overlay scales the existing CPU newspaper OCR worker to zero. GPU packages and model downloads occur on the server. Persist the asset volume, database and model caches. The first OCR job can require model downloads, so allow the approved model distribution endpoints during initialization. The overlay binds PostgreSQL, Redis, Neo4j and FastAPI published ports to server loopback. Configure the project HTTPS ingress on that host (or on the same private Compose network) to reach the API and accommodate the existing 100 MiB file limit plus multipart overhead.
