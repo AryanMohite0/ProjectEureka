@@ -21,38 +21,23 @@ flowchart TD
 
 The API, control worker and GPU worker share one private asset volume. Celery Beat schedules outbox dispatch, stale lease recovery and, when configured, SFTP polling. The control worker consumes `newspaper_control`; the GPU worker consumes `newspaper_ocr` with concurrency one. The GPU worker checks CUDA availability before consuming jobs. Paddle uses the configured Marathi Devanagari recognition model and tiled page processing. Page completion requires a verified rendered image and usable text. If OCR yields no text, the page is flagged as failed and a successfully rendered image remains visible. Large images receive a derived WebP preview when generation succeeds; the original remains available to the reader.
 
-## 1. Inspect the target server
+## 1. Use the server deployment plan
 
-The backend team should use the project's actual server inventory and existing deployment configuration to select the final settings. The repository contains a proposed Linux NVIDIA GPU deployment. The project server has yet to be inspected or tested by the Newspaper development team.
+The [server deployment plan](../../deployment/SERVER_DEPLOYMENT_PLAN.md) defines the target architecture. It specifies Linux Mint 22.3, a Python 3.12 environment under `/opt/eureka/backend`, systemd services, PostgreSQL, Redis and Neo4j. Reuse the planned `/etc/eureka/backend.env`, the existing Celery Beat scheduler and the API ingress through Cloudflare Tunnel. Back up the database and private assets before changes.
 
-Collect the following on the authorized target server.
+Confirm the deployed service configuration and approved storage location with the server team. The plan leaves GPU availability, the container runtime and SFTP enablement open. Confirm those items before selecting the worker runtime and enabling the feed.
 
-```bash
-uname -m
-cat /etc/os-release
-lscpu
-free -h
-df -h
-nvidia-smi
-docker version
-docker compose version
-docker compose ls
-docker ps --format '{{.Names}} {{.Image}} {{.Ports}} {{.Status}}'
-```
+## 2. Select the OCR runtime
 
-Confirm the GPU model, available VRAM, driver, available disk capacity, whether GPUs are shared, existing PostgreSQL/Redis/Neo4j services and versions, deployment project name, private networking, HTTPS ingress, approved package and model download access, and publisher SFTP and production identity configuration. Record the expected daily edition/page volume and processing window. The team can then determine whether the initial one-GPU worker is sufficient.
+For systemd, integrate the newspaper workers with the existing services. If the team approves Compose, use the two backend Compose files in step 4. The overlay starts its own database and broker services. Resolve service ownership and port bindings before applying it alongside any existing installation.
 
-## 2. Choose the deployment topology and GPU runtime
+For GPU OCR, confirm the assigned NVIDIA device, available VRAM and driver with `nvidia-smi`. Match `NEWSPAPER_PADDLE_CUDA_INDEX` to the driver and pinned Paddle wheel. The supplied GPU image defaults to `cu126`. The Compose option requires support for `!override` and the [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html).
 
-Use a Linux x86-64 project server with an NVIDIA GPU, a compatible driver, Docker Compose with support for the `!override` merge tag, and the [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html). Verify `nvidia-smi` on that host. Select `NEWSPAPER_PADDLE_CUDA_INDEX` for the installed driver and pinned Paddle GPU wheel. The existing GPU image defaults to `cu126`. Docker grants the worker one NVIDIA device through its [Compose GPU reservation](https://docs.docker.com/compose/how-tos/gpu-support/).
-
-Use `backend/docker-compose.yml` and `backend/docker-compose.newspaper-production.yml` under the existing EUREKA Compose project name. The root `docker-compose.vps.yml` belongs to the older SAVI application. Preserve and back up the existing database and asset volume before upgrading. If the project uses externally managed databases or another orchestrator, adapt the service definitions and connection settings consistently for the API, migration service, Beat, general worker, Newspaper control worker and GPU worker. The supplied overlay assumes PostgreSQL, Redis and Neo4j on the Compose network, so verify the topology before applying it to existing infrastructure.
-
-The initial configuration reserves one NVIDIA device, limits dispatched jobs to one globally across uploads and SFTP, processes one page at a time and uses `PP-OCRv5_mobile_det` with `devanagari_PP-OCRv5_mobile_rec` (`mr`). Retain the tested 300 DPI rendering target, 12,000-pixel maximum dimension, 100 million maximum rendered pixels, 10,000 detection candidates and overlapping tiles up to 3,520 × 3,520 pixels with 400-pixel overlap. Tiling activates above a 4,000-pixel page side and is capped at 16 tiles. After acquiring a GPU, verify the actual Paddle runtime with the `gpu-check` command in step 4. Assess throughput and memory usage on representative full-page editions before changing worker concurrency or GPU allocation.
+The supplied GPU configuration reserves one NVIDIA device, limits dispatched jobs to one globally across uploads and SFTP, processes one page at a time and uses `PP-OCRv5_mobile_det` with `devanagari_PP-OCRv5_mobile_rec` (`mr`). Retain the tested 300 DPI rendering target, 12,000-pixel maximum dimension, 100 million maximum rendered pixels, 10,000 detection candidates and overlapping tiles up to 3,520 × 3,520 pixels with 400-pixel overlap. Tiling activates above a 4,000-pixel page side and is capped at 16 tiles. Verify the assigned device with the `gpu-check` command in step 4. Assess throughput and memory usage on representative full-page editions before changing worker concurrency or GPU allocation.
 
 ## 3. Configure server environment and acquisition
 
-Create a private environment file outside the checkout from [the environment template](../../../backend/newspaper-production.env.example). For the supplied Compose deployment, the following values must be reviewed or supplied by the backend team.
+For Compose, create a private environment file outside the checkout from [the environment template](../../../backend/newspaper-production.env.example). Review these settings with the backend team.
 
 | Setting | Server-side requirement |
 |---|---|
@@ -70,13 +55,68 @@ Use the team's approved secret management mechanism. Restrict the environment fi
 
 Use a private, randomly generated API signing key of at least 32 characters. The production API rejects the built-in development secret, and the unauthenticated development token endpoint is unavailable. Use URL-safe generated database and Redis passwords for the Compose connection strings. Browser cross-origin access is denied by default when Newspaper is enabled in production. Configure `CORS_ALLOWED_ORIGINS` with exact trusted HTTPS origins only if direct browser access is required.
 
-For SFTP configure the authorized publisher host, port, username and remote directory. Create the private directory specified by `NEWSPAPER_SFTP_SECRET_DIR` with a readable `known_hosts` containing the independently verified host key and an authorized `id_ed25519` private key readable by container UID 1000 (mode 600). Set `NEWSPAPER_SFTP_ENABLED=true` once those are ready. Each complete file uses the existing `publication__edition__YYYY-MM-DD.pdf` or `.zip` convention. The polling interval defaults to 60 seconds. The control worker is the only container with the credentials mount.
+### Officer uploads
 
-The credentials directory must exist even when scheduled SFTP is disabled because the overlay mounts it explicitly. Configure the publisher's final delivery naming or its manifest sidecar contract. For example, `lokmat__mumbai-city__2026-12-13.pdf` and `loksatta__pune__2026-12-13.zip` represent separate issues. The officer upload form provides publication, edition region and date explicitly. The same acquisition pipeline validates both sources, records edition identity and hashes, and creates a job per physical page. The direct-upload form supports five canonical publications and accepts multiple regional edition files, with publication, region and issue date confirmed for each file. The officer may choose a common earliest processing time; files are registered separately and PostgreSQL retains the scheduled and waiting jobs. SFTP polling is independently configurable and feeds the same capacity-limited queue. A selected start time is an eligibility time, with actual completion dependent on the backlog and GPU throughput.
+The officer confirms the publication, region and issue date for each file in a batch. A common earliest processing time controls when the jobs become eligible. Both uploads and SFTP deliveries use the same edition validation, hashing and page queue.
+
+### Configure newspaper SFTP on the existing SSH server
+
+EUREKA pulls files over the existing SSH listener on **TCP port 22**. Keep the plan's internal management network or approved Cloudflare Access restrictions. Confirm that the publisher and the control worker each have an authorized route. The adapter connects directly to the configured host and port. If access requires a TCP connector, arrange it with the network team and verify the route from the worker's network.
+
+1. **Check the SSH service.** On the SSH host, run `sudo sshd -T | grep -E '^(port|subsystem) '`. Keep the existing SFTP subsystem if present. If absent, add `Subsystem sftp internal-sftp` once in the global configuration before any `Match` block. Check included configuration files for existing definitions.
+
+2. **Provision separate accounts.** The following example uses `newspaper_drop` for the publisher and `newspaper_pull` for EUREKA. Have the administrator provision both accounts with membership in the dedicated `newspaper_feed` group. Use the approved filesystem location for the feed. Every component of the chroot path must be root-owned and writable only by root. Give the publisher write access inside the chroot and the pull account group read and traverse permissions.
+
+   ```bash
+   sudo install -d -o root -g root -m 0755 /srv/eureka-feed /etc/ssh/newspaper-keys
+   sudo install -d -o newspaper_drop -g newspaper_feed -m 2750 /srv/eureka-feed/outbound
+   ```
+
+   Install each account's authorized public key in a separate root-owned file named after the account under `/etc/ssh/newspaper-keys/` with mode `0644`. Generate the pull key pair through the approved secret management process. Keep the private key accessible only to the control worker.
+
+3. **Restrict the two accounts.** Add these example blocks at the end of the effective SSH configuration. Adapt paths and account names to the approved setup. The pull account uses the SFTP server's read-only mode.
+
+   ```text
+   Match User newspaper_drop
+       ChrootDirectory /srv/eureka-feed
+       AuthorizedKeysFile /etc/ssh/newspaper-keys/%u
+       AuthenticationMethods publickey
+       DisableForwarding yes
+       PermitTTY no
+       ForceCommand internal-sftp -d /outbound -u 0027
+
+   Match User newspaper_pull
+       ChrootDirectory /srv/eureka-feed
+       AuthorizedKeysFile /etc/ssh/newspaper-keys/%u
+       AuthenticationMethods publickey
+       DisableForwarding yes
+       PermitTTY no
+       ForceCommand internal-sftp -R -d /outbound
+   ```
+
+   See the [OpenSSH server configuration](https://man.openbsd.org/sshd_config#Match) and [SFTP server options](https://man.openbsd.org/sftp-server.8).
+
+4. **Validate before reloading.** Keep the current administrator session open. Run `sudo sshd -t` and check the effective settings for each feed account and an administrator using `sudo sshd -T -C user=ACCOUNT,host=CLIENT_HOST,addr=CLIENT_IP` with actual connection details. After validation, run `sudo systemctl reload ssh` on the planned host and verify a separate administrator login before closing the original session.
+
+5. **Pin the SSH host key.** Obtain the active server public host key and verify its SHA-256 fingerprint independently with the SSH administrator. For an active Ed25519 host key, run `sudo ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub -E sha256` on the SSH host. Put the verified public key in the worker's `known_hosts` using the exact hostname configured below. At port 22 the entry uses `hostname ssh-ed25519 BASE64_PUBLIC_KEY`. If setting `NEWSPAPER_SFTP_HOST_KEY_FINGERPRINT`, use the matching verified fingerprint.
+
+6. **Configure the worker and scheduler.** Use the following example values, replacing the hostname and account with the approved ones. The remote path is relative to the chroot root. For Compose, set `NEWSPAPER_SFTP_SECRET_DIR` to a private directory outside Git containing `known_hosts` and `id_ed25519`. The mount is read-only and must exist even when polling is disabled. Ensure container UID 1000 can read both files and restrict the private key to mode `0600`. For systemd, set `NEWSPAPER_SFTP_KNOWN_HOSTS_PATH` and `NEWSPAPER_SFTP_PRIVATE_KEY_PATH` to absolute paths readable by the worker account.
+
+   ```dotenv
+   NEWSPAPER_SFTP_HOST=ssh.example.invalid
+   NEWSPAPER_SFTP_PORT=22
+   NEWSPAPER_SFTP_USERNAME=newspaper_pull
+   NEWSPAPER_SFTP_REMOTE_DIR=/outbound
+   NEWSPAPER_SFTP_MAX_FILES_PER_POLL=10
+   NEWSPAPER_SFTP_POLL_INTERVAL_SECONDS=60
+   NEWSPAPER_SFTP_ENABLED=true
+   ```
+
+   Enable polling on Beat and the control worker after the keys, route and feed directory are ready. Set the API's `NEWSPAPER_SFTP_ENABLED` to the same value so MCC reports the correct feed status. The publisher should upload each PDF or image ZIP under a temporary `.part` name, set mode `0640` and rename it to `publication__edition__YYYY-MM-DD.pdf` or the equivalent `.zip` after the transfer finishes. Use canonical publication and regional edition codes. The per-file limit is 100 MiB.
 
 ### Hardware-aware OCR performance configuration
 
-The GPU deployment uses adaptive resource selection by default. The `newspaper_resource_probe` service reads the effective CPU affinity and cgroup CPU quota, available and total memory in the container environment, and the assigned NVIDIA GPU's VRAM and temperature without loading an OCR model. It atomically writes a private resource plan to the shared newspaper asset volume. Beat and the control, render, reconstruction and GPU workers read this common initial plan before starting. The GPU worker also checks its actual assigned device. On Windows Docker Desktop the probe measures the Linux/WSL2 resource allowance, which can be smaller than the laptop's physical RAM. The same procedure works on the Linux project server.
+The Compose GPU profile enables adaptive resource selection by default. The `newspaper_resource_probe` service reads the effective CPU affinity and cgroup CPU quota, available and total memory in the container environment, and the assigned NVIDIA GPU's VRAM and temperature without loading an OCR model. It atomically writes a private resource plan to the shared newspaper asset volume. Beat and the control, render, reconstruction and GPU workers read this common initial plan before starting. The GPU worker also checks its actual assigned device. On Windows Docker Desktop the probe measures the Linux/WSL2 resource allowance, which can be smaller than the laptop's physical RAM.
 
 The plan automatically selects bounded CPU worker counts, rendering and reconstruction buffers and GPU batch settings. With less than 10 GiB of effective RAM, or less than 7 GiB of available RAM at startup, the plan retains inline rendering/reconstruction and a single GPU worker to reserve memory. Larger systems may select CPU parallelism and larger eligible batches. GPU recognition batch size is fixed when the model is initialized, while tile grouping can shrink between pages based on VRAM, system RAM and temperature, and its in-memory ceiling is reduced after a GPU allocation error. Worker process counts are selected at startup to avoid restarting or duplicating models during active processing. The existing GPU queue remains limited to one inference page across all acquisition sources.
 
@@ -121,12 +161,62 @@ A separate one-page Marathi scan rendered successfully and entered `RESOURCE_WAI
 
 ## 4. Build and start the backend services
 
-Run the following commands **on the GPU project server** after reviewing the existing services, backing up persistent data, and supplying the actual server environment. Replace the environment-file path and use the existing Compose project name if one has been assigned (for example by setting `COMPOSE_PROJECT_NAME` before invoking the function).
+### Systemd deployment from the server plan
+
+Use the existing API, database, broker and Beat. Install the [newspaper worker dependencies](../../../backend/requirements-newspaper-worker.txt) in the backend virtual environment and apply the checkout's Alembic migrations through the project's release procedure. Give the API and workers the same writable private `NEWSPAPER_STORAGE_ROOT`. Set these shared flags in the planned backend environment.
+
+```dotenv
+NEWSPAPER_PIPELINE_ENABLED=true
+NEWSPAPER_CONTROL_QUEUE_ENABLED=true
+NEWSPAPER_PDF_RENDER_ENABLED=true
+NEWSPAPER_PDF_TEXT_EXTRACTION_ENABLED=true
+NEWSPAPER_REQUIRE_RENDERED_IMAGE=true
+NEWSPAPER_OCR_EXTERNAL_ENABLED=false
+```
+
+Set `NEWSPAPER_ADAPTIVE_RESOURCES_ENABLED=false` and use fixed settings from step 3 unless the team has integrated the shared resource probe. For inline processing, set `NEWSPAPER_RENDER_PREFETCH_PAGES=0` and `NEWSPAPER_RECONSTRUCTION_BACKLOG=0`. For parallel stages, run separate `render` and `reconstruct` workers with matching roles. Keep one GPU worker with `NEWSPAPER_WORKER_ROLE=gpu`, `NEWSPAPER_OCR_ENGINE=paddleocr_gpu` and the verified device and Marathi settings from the overlay. Install the matching GPU dependencies and run `python -m eureka.newspaper.production_worker gpu-check` in its service environment before starting the `gpu` worker.
+
+Add a dedicated control service. The example below uses the planned backend paths and a new worker-specific environment file. Put the SFTP endpoint and key paths from step 3 in that private file. Set `NEWSPAPER_SFTP_ENABLED=true` and the polling interval in the shared backend environment so the API, Beat and control worker agree. Keep the general worker on its existing queues.
+
+```ini
+[Unit]
+Description=EUREKA newspaper control worker
+After=network-online.target
+
+[Service]
+User=eureka
+Group=eureka
+WorkingDirectory=/opt/eureka/backend
+EnvironmentFile=/etc/eureka/backend.env
+EnvironmentFile=/etc/eureka/newspaper-control.env
+Environment=PYTHONPATH=/opt/eureka/backend/src:/opt/eureka/backend
+Environment=NEWSPAPER_WORKER_ROLE=control
+Environment=NEWSPAPER_OUTBOX_MAX_IN_FLIGHT=1
+ExecStart=/opt/eureka/backend/.venv/bin/python -m eureka.newspaper.production_worker control
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Save the example as `/etc/systemd/system/eureka-newspaper-control.service`. After active work drains, reload the units and restart affected services to apply the environment. For the new control service and existing scheduler, run the following.
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable eureka-newspaper-control.service
+sudo systemctl restart eureka-newspaper-control.service eureka-beat.service
+sudo systemctl is-active eureka-newspaper-control.service eureka-beat.service
+```
+
+### Optional Compose deployment
+
+Use this path only for an approved Compose installation. Set `NEWSPAPER_ENV_FILE` to the private environment file and use the existing Compose project name. Run from the checkout root.
 
 ```bash
 cd backend
 compose() {
-  docker compose --env-file /srv/eureka/secrets/newspaper-production.env \
+  docker compose --env-file "${NEWSPAPER_ENV_FILE:?Set the approved private environment file path}" \
     -f docker-compose.yml -f docker-compose.newspaper-production.yml \
     --profile core --profile app --profile worker --profile newspaper-gpu "$@"
 }
@@ -137,6 +227,8 @@ compose up -d
 compose ps -a
 compose logs --tail 100 newspaper_resource_probe newspaper_control newspaper_gpu_worker celery_beat newspaper_migrate
 ```
+
+For a running Compose stack, let active work finish before applying new feed settings with `compose up -d --no-deps --force-recreate newspaper_control celery_beat`. If the enablement flag changed, include `api` in that command to refresh the status shown in MCC.
 
 The one-shot migration service must exit successfully before the API and newspaper services start. Keep a single Beat instance. The overlay scales the existing CPU newspaper OCR worker to zero. GPU packages and model downloads occur on the server. Persist the asset volume, database and model caches. The first OCR job can require model downloads, so allow the approved model distribution endpoints during initialization. The overlay binds PostgreSQL, Redis, Neo4j and FastAPI published ports to server loopback. Configure the project HTTPS ingress on that host (or on the same private Compose network) to reach the API and accommodate the existing 100 MiB file limit plus multipart overhead.
 
@@ -161,8 +253,64 @@ The backend team should coordinate with the frontend and identity owners to vali
 
 ## 6. Acceptance procedure on the project server
 
+### Verify automatic SFTP acquisition
+
+1. **Test the worker connection.** Run this read-only check from the control worker's runtime. For Compose, use the command below. A successful listing confirms the pinned host key, account and directory access. An empty directory is valid.
+
+   ```bash
+   compose exec -T newspaper_control python - <<'PY'
+   from eureka.newspaper.sftp_adapter import ParamikoSFTPTransport, SFTPConnectionConfig
+
+   config = SFTPConnectionConfig.from_settings()
+   with ParamikoSFTPTransport(config) as transport:
+       print("Host verified", transport.host_key_verified)
+       print("Entries", len(transport.list_entries(config.remote_dir)))
+   PY
+   ```
+
+   For systemd, replace the first line of the Compose example with the command below. Keep the Python body and closing `PY`.
+
+   ```bash
+   sudo systemd-run --pipe --wait --collect --uid=eureka --gid=eureka \
+     --working-directory=/opt/eureka/backend \
+     --property=EnvironmentFile=/etc/eureka/backend.env \
+     --property=EnvironmentFile=/etc/eureka/newspaper-control.env \
+     --setenv=PYTHONPATH=/opt/eureka/backend/src:/opt/eureka/backend \
+     /opt/eureka/backend/.venv/bin/python - <<'PY'
+   ```
+
+2. **Deliver one new issue.** Use an authorized multi-page scanned Marathi PDF with a publication, region and date absent from EUREKA. From the publisher's SFTP session, use the following example, substituting the actual filename and issue date. Leave the final file in place for a second poll.
+
+   ```text
+   cd /outbound
+   put issue.pdf lokmat__pune__2026-12-23.pdf.part
+   chmod 0640 lokmat__pune__2026-12-23.pdf.part
+   rename lokmat__pune__2026-12-23.pdf.part lokmat__pune__2026-12-23.pdf
+   ```
+
+3. **Observe the scheduled pull.** Let Beat run without a manual task or officer upload. The default interval is 60 seconds. A file younger than the five-second quiet window can wait until the next poll. Check the Beat schedule entry `poll-newspaper-sftp` and the control worker's `poll_newspaper_sftp_task` on `newspaper_control`.
+
+   ```bash
+   # Systemd with the plan's Beat log destination
+   sudo grep 'poll-newspaper-sftp' /var/log/eureka/celery-beat.log | tail
+   sudo journalctl -u eureka-newspaper-control.service --since '10 minutes ago' | grep poll_newspaper_sftp_task
+   ```
+
+   ```bash
+   # Compose
+   compose logs --since 10m celery_beat newspaper_control | grep -E 'poll-newspaper-sftp|poll_newspaper_sftp_task'
+   ```
+
+   With one new file in the feed, expect `acquired` to be 1 and `failed` to be 0. On the next poll expect `deduplicated` to be 1 and `acquired` to be 0. Confirm the existing edition and page job counts stay unchanged on the repeat poll.
+
+4. **Verify the receipt.** Using an authorized officer session, query `GET /api/v1/newspaper/editions?publication_code=lokmat&edition_code=pune&publish_date=2026-12-23` with the actual issue details. Record `edition_id` and check that `source_type` is `sftp_pull`. Confirm the issue appears in MCC and use the acceptance script below to verify the `sftp_pull` source, rendered images and extracted text. Search the reader for a Marathi word visible on the page.
+
+5. **Keep the feed moving.** The worker inspects the first 10 candidate filenames in sorted order by default, including previously acquired files. The publisher should archive confirmed deliveries outside `/outbound` after verification. Set `NEWSPAPER_SFTP_MAX_FILES_PER_POLL` to cover the expected active delivery window and check `total_candidates` against `inspected` in the task result. A full window of old files can prevent later filenames from being reached.
+
+### Verify both acquisition paths
+
 1. Upload a new multi-page scanned Marathi newspaper through the officer interface and record its edition UUID.
-2. Place another authorized multi-page Marathi newspaper in the configured publisher SFTP feed and allow the scheduled poll to acquire it. Record its edition UUID.
+2. Use the distinct multi-page issue acquired through the scheduled SFTP check above and its edition UUID.
 3. Wait for the two editions to enter a terminal state. Inspect queue logs for GPU initialization and successful page jobs.
 4. Use an authorized production API bearer token supplied securely in `EUREKA_ACCEPTANCE_BEARER` and the API origin in `EUREKA_ACCEPTANCE_API_URL`. Run the verification script from `backend/` in the checkout on the server or an authorized administration host with `httpx` installed. The API URL must be the origin, such as `https://your-approved-api-host`, because the script supplies its `/api/v1/newspaper` path. The two UUIDs are the registered edition IDs returned by the upload and edition listing APIs.
 
@@ -183,7 +331,7 @@ The backend team should coordinate with the frontend and identity owners to vali
 |---|---|
 | GPU worker exits at startup | Inspect GPU driver, container GPU access and the Paddle wheel selection. Repeat `gpu-check` after correcting the runtime. |
 | Edition stays queued | Check Redis, the Beat schedule, the control queue and worker readiness. Verify the shared database and asset volume, and inspect the outbox and lease state. |
-| SFTP receipt is missing | Check schedule enablement, file stability and naming/manifest validation, publisher reachability, permissions and pinned host identity. |
+| SFTP receipt is missing | Check Beat and control flags, the private port 22 route, pinned host key, file permissions, stability, naming and the sorted candidate limit. |
 | Reader returns missing image or text | Check the edition/page status, shared asset volume integrity, worker logs and API permissions. |
 | API or MCC rejects login | Verify real backend token issuance, expiration, role and district claims, frontend proxy configuration and identity integration. |
 
@@ -191,7 +339,7 @@ Keep the database, original files, rendered images and model caches persistent t
 
 ## 8. Deployment handover evidence
 
-Record the deployed commit, environment and runtime versions, selected CUDA wheel, GPU model and VRAM, Compose validation and migration result, service health, acceptance edition IDs and page counts, verified images and extracted text, frontend role/search checks, measured throughput and any remaining blocker. Share sanitized logs and test results with the project team. Keep actual secrets and private newspaper content in their approved systems.
+Record the deployed commit, environment and runtime versions, selected CUDA wheel, GPU model and VRAM, service configuration validation and migration result, service health, scheduled SFTP acquisition and duplicate counts, acceptance edition IDs and page counts, verified images and extracted text, frontend role/search checks, measured throughput and any remaining blocker. Share sanitized logs and test results with the project team. Keep actual secrets and private newspaper content in their approved systems.
 
 ## Preparation evidence
 
@@ -215,11 +363,11 @@ The subsequent [local integration and security acceptance](phase6c-local-accepta
 
 Copy the following prompt into the team's own development assistant while it has access to the EUREKA checkout and the authorized project-server environment.
 
-> We need to deploy the EUREKA Newspaper module on our actual project server, using the server's dedicated NVIDIA GPU for automatic Marathi PaddleOCR. Read `docs/features/newspaper/deployment-guide.md`, `docs/features/newspaper/phase6c-local-acceptance.md`, `backend/docker-compose.yml`, `backend/docker-compose.newspaper-production.yml`, `backend/newspaper-production.env.example`, `backend/Dockerfile.newspaper-gpu-worker`, `backend/src/eureka/newspaper/production_worker.py` and `backend/scripts/verify_newspaper_production.py`.
+> We need to deploy the EUREKA Newspaper module on our actual project server, with automatic Marathi PaddleOCR. Start with `docs/deployment/SERVER_DEPLOYMENT_PLAN.md`. Read `docs/features/newspaper/deployment-guide.md`, `docs/features/newspaper/phase6c-local-acceptance.md`, `backend/docker-compose.yml`, `backend/docker-compose.newspaper-production.yml`, `backend/newspaper-production.env.example`, `backend/Dockerfile.newspaper-gpu-worker`, `backend/src/eureka/newspaper/production_worker.py` and `backend/scripts/verify_newspaper_production.py`.
 >
-> First inspect our server hardware, OS, available GPU and VRAM, NVIDIA driver and container runtime, existing databases, Redis, Neo4j, EUREKA deployment project, persistent storage, network ingress, publisher SFTP and official authentication configuration. Use our actual infrastructure and approved secret store to finalize the configuration. Preserve existing deployment data, service dependencies and project conventions, and back up the persistent database and assets before changes. Keep credentials outside Git and assistant logs.
+> Use the planned systemd services and private network as the baseline. Confirm the approved storage, assigned GPU and driver, worker runtime, SSH route and identity integration with the server team. Use the approved secret store. Preserve existing deployment data, service dependencies and project conventions, and back up the persistent database and assets before changes. Keep credentials outside Git and assistant logs.
 >
-> Adapt the supplied Compose overlay or our existing orchestrator as needed. Verify Paddle GPU runtime compatibility with `gpu-check`, retain the tested Marathi OCR and rendering parameters, configure the shared private asset storage, run Alembic migrations, and start the API, control worker, GPU worker and single Celery Beat scheduler. Configure scheduled SFTP acquisition using verified host identity and authorized publisher credentials. Keep OCR on the project GPU, with external OCR and CPU fallback disabled. Validate API health, queue routing, service startup, migration revision, persistence and HTTPS connectivity.
+> Integrate the newspaper workers with the existing deployment. Use Compose only if approved. Verify Paddle GPU runtime compatibility with `gpu-check`, retain the tested Marathi OCR and rendering parameters, configure the shared private asset storage, run Alembic migrations, and start the API, control worker, GPU worker and single Celery Beat scheduler. Configure SFTP on the existing SSH listener on port 22 as described in step 3. Verify host identity, separate publisher and read-only pull access, automatic Beat polling, the edition receipt and deduplication using step 6. Keep OCR on the project GPU, with external OCR and CPU fallback disabled. Validate API health, queue routing, service startup, migration revision, persistence and HTTPS connectivity.
 >
 > Coordinate MCC feature flags and real officer authentication with the frontend and identity owners. Resolve the outstanding shared authentication issues before public production exposure. Upload a new scanned Marathi issue as an authorized officer and acquire another issue through the scheduled SFTP feed. Verify all physical pages render, PaddleOCR extracts Marathi text on the server GPU, the text is imported automatically, and both editions appear and are searchable in MCC. Run `backend/scripts/verify_newspaper_production.py` with the two edition UUIDs and an approved API session. Exercise duplicate handling, retry/recovery and district authorization, and measure GPU and processing throughput using representative authorized regional editions.
 >
